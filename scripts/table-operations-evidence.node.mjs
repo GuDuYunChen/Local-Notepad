@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { JSDOM } from 'jsdom'
-import { TABLE_OPERATIONS_BUDGET_MS, TABLE_OPERATIONS_CHECKS, observeTableSearchRange, tableFromContent, tableOperationSeed } from './table-operations-desktop-driver.mjs'
+import { TABLE_OPERATIONS_BUDGET_MS, TABLE_OPERATIONS_CHECKS, observeTableSearchRange, observeTableReorderHandle,
+  trackTableReorderHandle, tableFromContent, tableOperationSeed } from './table-operations-desktop-driver.mjs'
 import { TABLE_OPERATIONS_VERSION, TABLE_OPERATIONS_SOURCES, TABLE_OPERATIONS_SCREENSHOTS,
   tableOperationsHash, validateTableOperationsReport } from './table-operations-evidence.mjs'
 import { tableOperationsUntil } from './run-table-operations-desktop.mjs'
@@ -175,12 +176,45 @@ function syntheticReport() {
   report.saved = { main: { id: 'main', content: doc(retried) }, large: { id: 'large', content: doc(large) }, destination: { id: 'destination', content: tableOperationSeed('synthetic destination') } }
   report.nativeInputs[1] = { sequence: 2, method: 'Input.dispatchKeyEvent', type: 'rawKeyDown', key: 'Escape' }
   report.nativeDrags = []
-  for (const [kind, inputStart, target] of [['row', 70 + paletteInputCount, { x: 30, y: 240 }], ['col', 82 + paletteInputCount, { x: 270, y: 60 }]]) {
-    const source = { x: 30, y: 60, width: 26 }, data = { items: [{ mimeType: 'application/x-local-notepad-table-reorder', data: 'real-start-token-placeholder-' + kind }], dragOperationsMask: 16 }
+  report.handleApproaches = []
+  for (const [index, [kind, priorStart, target]] of [['row', 70 + paletteInputCount, { x: 30, y: 240 }], ['col', 82 + paletteInputCount, { x: 270, y: 60 }]].entries()) {
+    const start = priorStart + index * 7, inputStart = start + 7
+    const rect = (left, top, width, height) => ({ left, top, right: left + width, bottom: top + height, width, height })
+    const tableRect = rect(100, 100, 480, 120), cellRect = rect(100, 100, 120, 40)
+    const handleRect = kind === 'row' ? rect(72, 107, 26, 26) : rect(147, 72, 26, 26)
+    const source = { x: handleRect.left + 13, y: handleRect.top + 13, width: 26 }
+    const cellPoint = { x: 160, y: 118, width: 120 }, handlePoint = { x: source.x, y: source.y }
+    const gutter = kind === 'row' ? { x: 99, y: 120 } : { x: 160, y: 99 }
+    const approach = { kind, row: 0, column: 0, inputStart: start, inputEnd: start + 5, saveInputStart: start + 5, saveInputEnd: start + 7,
+      source: cellPoint, gutter, target: handlePoint, contentBefore: doc(styled), contentAfter: doc(styled), sha256: tableOperationsHash(doc(styled)),
+      stages: [], observerReleased: true, complete: true }
+    const events = []
+    const event = (type, target, relatedTarget, point, buttons = 0) => ({ type, target, relatedTarget, ...point, trusted: true, buttons, button: 0 })
+    const transitions = (from, to, point) => [event('mouseout', from, to, point), event('mouseover', to, from, point), event('mousemove', to, 'outside', point)]
+    for (const [stageIndex, stage] of ['cell', 'gutter', 'hovered', 'pressed', 'clicked'].entries()) {
+      const point = stageIndex === 0 ? cellPoint : stageIndex === 1 ? gutter : handlePoint
+      if (stageIndex === 1) events.push(...transitions('cell', 'container', gutter))
+      if (stageIndex === 2) events.push(...transitions('container', 'handle', handlePoint))
+      if (stageIndex === 3) events.push(...['pointerdown', 'mousedown'].map(type => event(type, 'handle', 'outside', handlePoint, 1)))
+      if (stageIndex === 4) events.push(...['pointerup', 'mouseup', 'click'].map(type => event(type, 'handle', 'outside', handlePoint)))
+      approach.stages.push({ stage, afterInput: start + stageIndex + 1, row: 0, column: 0, text: 'R1C1', editable: 'true',
+        connected: true, sameCell: true, sameHandle: true, disabled: false, draggable: true, hovered: stageIndex >= 2,
+        table: clone(tableRect), cell: clone(cellRect), handle: clone(handleRect), viewport: { width: 1008, height: 655 },
+        point: { x: point.x, y: point.y, hit: ['cell', 'container', 'handle', 'handle', 'handle'][stageIndex] },
+        events: clone(events), eventOverflow: false, frameTimes: [stageIndex * 2 + 100, stageIndex * 2 + 101] })
+    }
+    report.handleApproaches.push(approach)
+    putInputs(start, [
+      ...[cellPoint, gutter, handlePoint].map(point => ({ method: 'Input.dispatchMouseEvent', type: 'mouseMoved', ...point, buttons: 0, button: 'none' })),
+      { method: 'Input.dispatchMouseEvent', type: 'mousePressed', ...handlePoint, buttons: 1, button: 'left', clickCount: 1 },
+      { method: 'Input.dispatchMouseEvent', type: 'mouseReleased', ...handlePoint, buttons: 0, button: 'left', clickCount: 1 },
+      ...keyInputs('s', 83, 2),
+    ])
+    const data = { items: [{ mimeType: 'application/x-local-notepad-table-reorder', data: 'real-start-token-placeholder-' + kind }], dragOperationsMask: 16 }
     report.nativeDrags.push({ kind, inputStart, inputEnd: inputStart + 8, source, target, completed: true,
       intercepted: [{ afterInputSequence: inputStart + 4, data: clone(data) }] })
     putInputs(inputStart, [
-      { method: 'Input.dispatchMouseEvent', type: 'mouseMoved', x: 90, y: 50, buttons: 0, button: 'none' },
+      { method: 'Input.dispatchMouseEvent', type: 'mouseMoved', ...cellPoint, buttons: 0, button: 'none' },
       { method: 'Input.dispatchMouseEvent', type: 'mouseMoved', ...source, buttons: 0, button: 'none' },
       { method: 'Input.dispatchMouseEvent', type: 'mousePressed', ...source, buttons: 1, button: 'left', clickCount: 1 },
       { method: 'Input.dispatchMouseEvent', type: 'mouseMoved', x: source.x + 9, y: source.y + 9, buttons: 1, button: 'left' },
@@ -230,6 +264,72 @@ test('displayed Table counts follow the renderer locale independently of the ver
   report.searchNavigation.statusCount.locale = 'de-DE'
   report.searchNavigation.statusCount.actual = new Intl.NumberFormat('de-DE').format(report.searchNavigation.statusCount.expected) + ' 字'
   assert.equal(validateTableOperationsReport(report, expected), true)
+})
+
+// This DOM model checks observation/cleanup only. Its synthetic MouseEvents
+// deliberately remain untrusted and cannot satisfy native evidence contracts.
+function handleObservationFixture() {
+  const dom = new JSDOM('<div class="editor-container"><div class="editor-input" contenteditable="true"><table><tr><td>R1C1</td></tr></table></div><button class="table-reorder-handle row" draggable="true">⋮⋮</button></div>', { runScripts: 'outside-only' })
+  const { window } = dom, { document } = window, control = document.querySelector('button'), cell = document.querySelector('td')
+  for (const element of document.querySelectorAll('table,td,button')) element.getBoundingClientRect = () => ({ left: 20, right: 46, top: 20, bottom: 46, width: 26, height: 26 })
+  let hit = control
+  document.elementFromPoint = () => hit
+  const tracked = window.eval(`(${trackTableReorderHandle.toString()})('.table-reorder-handle.row',0,0)`)
+  const read = window.eval(`(${observeTableReorderHandle.toString()})`)
+  const observe = () => JSON.parse(JSON.stringify(read.call(tracked, { x: 33, y: 33 })))
+  return { dom, window, document, control, cell, tracked, observe, hit: value => { hit = value } }
+}
+
+test('handle observation keeps exact DOM identity without changing content, attributes, focus, or scroll', () => {
+  const f = handleObservationFixture()
+  try {
+    const before = f.document.body.innerHTML, active = f.document.activeElement, view = f.observe()
+    assert.equal(view.sameHandle, true); assert.equal(view.sameCell, true); assert.equal(view.connected, true)
+    assert.equal(view.point.hit, 'handle'); assert.equal(view.draggable, true); assert.equal(view.disabled, false)
+    assert.equal(f.document.body.innerHTML, before); assert.equal(f.document.activeElement, active)
+    assert.equal(f.document.querySelector('table').scrollTop, 0); assert.equal(f.tracked.events.length, 0)
+  } finally { f.tracked.stop(); f.dom.window.close() }
+})
+
+test('handle observation refuses a visually identical replacement and retains actual hit-test occlusion', () => {
+  const f = handleObservationFixture()
+  try {
+    f.hit(f.cell)
+    assert.equal(f.observe().point.hit, 'cell')
+    const replacement = f.control.cloneNode(true)
+    f.control.replaceWith(replacement); f.hit(replacement)
+    const view = f.observe()
+    assert.equal(view.sameHandle, false); assert.equal(view.connected, false); assert.equal(view.point.hit, 'container')
+    f.cell.replaceWith(f.cell.cloneNode(true))
+    assert.equal(f.observe().sameCell, false)
+  } finally { f.tracked.stop(); f.dom.window.close() }
+})
+
+test('handle document observer records original transition targets and releases every listener', () => {
+  const f = handleObservationFixture()
+  try {
+    f.cell.dispatchEvent(new f.window.MouseEvent('mouseout', { bubbles: true, relatedTarget: f.control }))
+    f.control.dispatchEvent(new f.window.MouseEvent('mouseover', { bubbles: true, relatedTarget: f.cell }))
+    f.control.dispatchEvent(new f.window.MouseEvent('click', { bubbles: true, clientX: 33, clientY: 33 }))
+    assert.deepEqual(f.observe().events.map(event => [event.type, event.target, event.relatedTarget, event.trusted]), [
+      ['mouseout', 'cell', 'handle', false], ['mouseover', 'handle', 'cell', false], ['click', 'handle', 'outside', false],
+    ])
+    f.tracked.stop()
+    for (const type of ['mouseout', 'mouseover', 'mousemove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dragstart']) {
+      f.control.dispatchEvent(new f.window.MouseEvent(type, { bubbles: true }))
+    }
+    assert.equal(f.tracked.events.length, 3)
+  } finally { f.tracked.stop(); f.dom.window.close() }
+})
+
+test('handle observation retains a bounded event prefix and exposes overflow for rejection', () => {
+  const f = handleObservationFixture()
+  try {
+    for (let index = 0; index < 128; index++) f.control.dispatchEvent(new f.window.MouseEvent('mousemove', { bubbles: true }))
+    assert.equal(f.observe().eventOverflow, false); assert.equal(f.observe().events.length, 128)
+    f.control.dispatchEvent(new f.window.MouseEvent('mousemove', { bubbles: true }))
+    assert.equal(f.observe().eventOverflow, true); assert.equal(f.observe().events.length, 128)
+  } finally { f.tracked.stop(); f.dom.window.close() }
 })
 
 // A DOM geometry model verifies the read-only observer and its source of
@@ -328,10 +428,19 @@ const changeSearchMatch = mutate => report => {
   mutate(report.searchNavigation.match, report)
   report.searchNavigation.last = structuredClone(report.searchNavigation.match)
 }
+const changeHandleEvents = update => report => {
+  report.handleApproaches[0].stages.forEach(view => { view.events = update(view.events) })
+}
+const moveHandleTransition = target => report => {
+  const approach = report.handleApproaches[0], point = approach[target]
+  approach.stages.forEach(view => { view.events = view.events.map(event =>
+    ['mouseout', 'mouseover', 'mousemove'].includes(event.type) && event.x === point.x && event.y === point.y ? { ...event, x: event.x + 40 } : event) })
+}
 
 const refusals = [
   ['missing Table check', report => report.checks.pop()],
   ['old version', report => { report.version = '4.249.1' }],
+  ['accepted 4.249.2 substituted for the hover repair', report => { report.version = '4.249.2' }],
   ['Linux substituted for Windows', report => { report.platform = 'linux' }],
   ['fixture substituted for packaged app', report => { report.app.packaged = false }],
   ['mocked backend', report => { report.realBackend = false }],
@@ -489,6 +598,56 @@ const refusals = [
     ['stale Table content-entry source pin: ' + source, report => { report.sourceFiles[source] = '0'.repeat(40) }],
   ]),
   ['missing native input', report => { report.nativeInputs = [] }],
+  ['missing native handle approach and click evidence', report => { delete report.handleApproaches }],
+  ['column handle omitted from native approach coverage', report => { report.handleApproaches.pop() }],
+  ['incomplete native handle approach', report => { report.handleApproaches[0].complete = false }],
+  ['native handle observer not released', report => { report.handleApproaches[0].observerReleased = false }],
+  ['native handle observation cleanup error', report => { report.handleApproaches[0].cleanupError = 'release failed' }],
+  ['native handle event capture overflowed', report => { report.handleApproaches[0].stages[4].eventOverflow = true }],
+  ['handle removed during gutter dwell', report => { report.handleApproaches[0].stages[1].connected = false }],
+  ['original handle replaced before pointer press', report => { report.handleApproaches[0].stages[2].sameHandle = false }],
+  ['source cell replaced during native approach', report => { report.handleApproaches[0].stages[1].sameCell = false }],
+  ['native gutter point still hits the Table', report => { report.handleApproaches[0].stages[1].point.hit = 'table' }],
+  ['native handle is covered at its endpoint', report => { report.handleApproaches[0].stages[2].point.hit = 'other-table' }],
+  ['native handle does not retain hover', report => { report.handleApproaches[0].stages[2].hovered = false }],
+  ['native handle becomes disabled on press', report => { report.handleApproaches[0].stages[3].disabled = true }],
+  ['native hover skips the gutter frame observations', report => { report.handleApproaches[0].stages[1].frameTimes = [] }],
+  ['native hover repeats one frame as a dwell', report => { report.handleApproaches[0].stages[1].frameTimes[1] = report.handleApproaches[0].stages[1].frameTimes[0] }],
+  ['native hover observation belongs to a later input', report => { report.handleApproaches[0].stages[1].afterInput += 1 }],
+  ['native approach did not actually enter the gap', report => {
+    const approach = report.handleApproaches[0]
+    approach.gutter = { x: approach.source.x, y: approach.source.y }
+    Object.assign(report.nativeInputs[approach.inputStart + 1], approach.gutter)
+    Object.assign(approach.stages[1].point, approach.gutter)
+  }],
+  ['native handle moves while pressed', report => {
+    const rect = report.handleApproaches[0].stages[3].handle; rect.left += 2; rect.right += 2
+  }],
+  ['native hover drops the document mouseout transition', changeHandleEvents(events => events.filter(event => event.type !== 'mouseout'))],
+  ['native hover drops the document mouseover transition', changeHandleEvents(events => events.filter(event => event.type !== 'mouseover'))],
+  ['native gutter event coordinates disagree with the real hit point', moveHandleTransition('gutter')],
+  ['native endpoint event coordinates disagree with the real handle', moveHandleTransition('target')],
+  ['native handle press omits pointerdown', changeHandleEvents(events => events.filter(event => event.type !== 'pointerdown'))],
+  ['native handle mousedown precedes pointerdown', changeHandleEvents(events => {
+    const copy = structuredClone(events), pointer = copy.findIndex(event => event.type === 'pointerdown'), mouse = copy.findIndex(event => event.type === 'mousedown')
+    if (pointer >= 0 && mouse >= 0) [copy[pointer], copy[mouse]] = [copy[mouse], copy[pointer]]
+    return copy
+  })],
+  ['native click substitutes a synthetic event', changeHandleEvents(events => events.map(event => event.type === 'click' ? { ...event, trusted: false } : event))],
+  ['native handle click never occurs', changeHandleEvents(events => events.filter(event => event.type !== 'click'))],
+  ['native handle click reaches a different target', changeHandleEvents(events => events.map(event => event.type === 'click' ? { ...event, target: 'container' } : event))],
+  ['native handle click lands away from its observed endpoint', changeHandleEvents(events => events.map(event => event.type === 'click' ? { ...event, x: event.x + 40 } : event))],
+  ['native ordinary click unexpectedly starts a drag', report => {
+    report.handleApproaches[0].stages[4].events.push({ type: 'dragstart', trusted: true, target: 'handle', x: 85, y: 120, buttons: 1, button: 0 })
+  }],
+  ['native handle click lacks the matching release', report => { report.handleApproaches[0].inputEnd -= 1 }],
+  ['native handle click is not followed by Ctrl+S', report => { report.nativeInputs[report.handleApproaches[0].saveInputStart].modifiers = 0 }],
+  ['native handle click changes complete JSON despite a matching checksum', report => {
+    const approach = report.handleApproaches[0], changed = JSON.parse(approach.contentAfter)
+    changed.root.children.push({ type: 'paragraph', version: 1, children: [] })
+    approach.contentAfter = JSON.stringify(changed); approach.sha256 = tableOperationsHash(approach.contentAfter)
+  }],
+  ['native drag is not linked to its completed approach', report => { report.handleApproaches[0].saveInputEnd += 1 }],
   ['invented drag data', report => { report.nativeInputs[report.nativeDrags[0].inputStart + 6].data.items = [] }],
   ['old native drag movement omitted its left button', report => { delete report.nativeInputs[report.nativeDrags[0].inputStart + 3].button }],
   ['missing actual native drag interception', report => { report.nativeDrags[0].intercepted = [] }],

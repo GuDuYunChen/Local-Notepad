@@ -9,6 +9,13 @@ import { toast } from '~/services/toast'
 const REORDER_MIME = 'application/x-local-notepad-table-reorder'
 let dragSequence = 0
 
+function containsPointer(event, left, top, right, bottom) {
+  return [event.clientX, event.clientY, left, top, right, bottom].every(Number.isFinite)
+    && right > left && bottom > top
+    && event.clientX >= left && event.clientX <= right
+    && event.clientY >= top && event.clientY <= bottom
+}
+
 function findCellInfo(editor, cellElement) {
   let result = null
   editor.getEditorState().read(() => {
@@ -39,10 +46,15 @@ function $validSession(session) {
 export default function TableReorderPlugin({ documentId }) {
   const [editor] = useLexicalComposerContext()
   const beginWrite = useEditorWriteScope(editor, documentId)
-  const [handle, setHandle] = useState(null)
+  const [handle, setHandleState] = useState(null)
+  const handleRef = useRef(null)
   const sessionRef = useRef(null)
   const rowButtonRef = useRef(null), colButtonRef = useRef(null)
   const targetsRef = useRef([])
+  const setHandle = useCallback(value => {
+    handleRef.current = value
+    setHandleState(value)
+  }, [])
 
   const clearTargets = useCallback(() => {
     for (const element of targetsRef.current) element.classList.remove('table-row-drop-target', 'table-col-drop-target')
@@ -52,7 +64,7 @@ export default function TableReorderPlugin({ documentId }) {
     sessionRef.current = null
     clearTargets()
     setHandle(null)
-  }, [clearTargets])
+  }, [clearTargets, setHandle])
 
   useEffect(() => {
     let frame = 0
@@ -66,6 +78,32 @@ export default function TableReorderPlugin({ documentId }) {
       clear()
       const container = rootElement?.closest('.editor-container')
       if (!container) return
+      const approachesHandle = event => {
+        const cell = handleRef.current?.cellElement
+        if (!cell?.isConnected || !rootElement.contains(cell)) return false
+        const row = cell.closest('tr'), table = cell.closest('table')
+        if (!row || !table) return false
+        const cellRect = cell.getBoundingClientRect(), rowRect = row.getBoundingClientRect()
+        const tableRect = table.getBoundingClientRect()
+        if (cellRect.width <= 0 || cellRect.height <= 0 || rowRect.height <= 0 || tableRect.width <= 0 || tableRect.height <= 0) return false
+        const rowButton = rowButtonRef.current, colButton = colButtonRef.current
+        // The buttons sit outside the table. Preserve their current source while
+        // crossing the gutter, including diagonal approaches from a tall row or
+        // wide column. Read live viewport geometry instead of using a hide timer.
+        if (rowButton?.isConnected) {
+          const rect = rowButton.getBoundingClientRect()
+          if (rect.width > 0 && rect.height > 0 && containsPointer(event,
+            Math.min(rect.left, tableRect.left), Math.min(rect.top, rowRect.top),
+            Math.max(rect.right, tableRect.left), Math.max(rect.bottom, rowRect.bottom))) return true
+        }
+        if (colButton?.isConnected) {
+          const rect = colButton.getBoundingClientRect()
+          if (rect.width > 0 && rect.height > 0 && containsPointer(event,
+            Math.min(rect.left, cellRect.left), Math.min(rect.top, tableRect.top),
+            Math.max(rect.right, cellRect.right), Math.max(rect.bottom, tableRect.top))) return true
+        }
+        return false
+      }
       const updateHandle = event => {
         if (sessionRef.current || ownsHandle(event.target)) { stopFrame(); return }
         stopFrame()
@@ -75,7 +113,10 @@ export default function TableReorderPlugin({ documentId }) {
           frame = 0
           if (!editor.isEditable() || sessionRef.current) return
           const cellElement = target?.closest?.('td, th')
-          if (!cellElement || !rootElement.contains(cellElement)) { setHandle(null); return }
+          if (!cellElement || !rootElement.contains(cellElement)) {
+            if (!cellElement && approachesHandle(event)) return
+            setHandle(null); return
+          }
           const info = findCellInfo(editor, cellElement)
           if (!info) { setHandle(null); return }
           const rowElement = cellElement.closest('tr'), tableElement = cellElement.closest('table')
@@ -192,9 +233,9 @@ export default function TableReorderPlugin({ documentId }) {
       window.removeEventListener('blur', clear)
       window.removeEventListener('resize', clear)
       window.removeEventListener('keydown', key, true)
-      stopFrame(); sessionRef.current = null; clearTargets()
+      stopFrame(); handleRef.current = null; sessionRef.current = null; clearTargets()
     }
-  }, [editor, documentId, cancel, clearTargets])
+  }, [editor, documentId, cancel, clearTargets, setHandle])
 
   if (!handle) return null
   const startDrag = (event, type) => {

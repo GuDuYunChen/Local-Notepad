@@ -485,3 +485,206 @@ test('a large table retains every long cell value through distant column reorder
   expect(tableJSON().colWidths).toEqual([160, 200, 155])
   expect(texts()).toEqual(original.map(row => [row[1], row[2], row[0]]))
 })
+
+// These mounted regressions model viewport geometry and explicitly dispatch the
+// pointer's non-cell targets. happy-dom has no native layout or hit testing;
+// Windows acceptance must independently verify painted bounds, elementFromPoint,
+// and a real drag. The original gesture fixtures and assertions above stay intact.
+function mockReorderApproachGeometry() {
+  const container = host.querySelector('.editor-container'), input = editor.getRootElement()
+  const table = input.querySelector('table'), heights = [64, 104, 60]
+  const rectangle = (left, top, width, height) => ({
+    x: left, y: top, left, top, right: left + width, bottom: top + height,
+    width, height, toJSON() {},
+  })
+  const hostBox = rectangle(40, 30, 880, 660), tableBox = rectangle(180, 164, 480, 228)
+  container.scrollTop = 36
+  Object.defineProperties(container, {
+    clientWidth: { configurable: true, value: hostBox.width },
+    clientHeight: { configurable: true, value: hostBox.height },
+  })
+  Object.defineProperties(table, {
+    clientWidth: { configurable: true, value: tableBox.width },
+    clientHeight: { configurable: true, value: tableBox.height },
+  })
+  vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function () {
+    if (this === container) return hostBox
+    if (this === input) return rectangle(56, -6, 848, 960)
+    if (this === table) return tableBox
+    if (this.matches('.table-reorder-handle')) return rectangle(
+      hostBox.left + parseFloat(this.style.left) - container.scrollLeft,
+      hostBox.top + parseFloat(this.style.top) - container.scrollTop, 26, 26,
+    )
+    const row = this.closest('tr')
+    if (row?.closest('table') === table) {
+      const index = [...table.rows].indexOf(row), height = heights[index]
+      const top = tableBox.top + heights.slice(0, index).reduce((sum, value) => sum + value, 0)
+      if (this === row) return rectangle(tableBox.left, top, tableBox.width, height)
+      const cell = this.closest('td, th'), cells = [...row.cells]
+      const left = tableBox.left + cells.slice(0, cells.indexOf(cell)).reduce((sum, item) => sum + parseFloat(item.style.width), 0)
+      return rectangle(left, top, parseFloat(cell.style.width), height)
+    }
+    return rectangle(tableBox.left, tableBox.bottom + 24, tableBox.width, 32)
+  })
+  return { container, input, table }
+}
+
+const reorderLabel = type => type === 'row' ? '拖动当前行排序' : '拖动当前列排序'
+const center = rectangle => ({ x: rectangle.left + rectangle.width / 2, y: rectangle.top + rectangle.height / 2 })
+const pointer = (element, type, point, buttons = 0) => {
+  const event = new PointerEvent(type, {
+    bubbles: true, cancelable: true, pointerId: 1, pointerType: 'mouse', isPrimary: true,
+    clientX: point.x, clientY: point.y, button: 0, buttons,
+  })
+  element.dispatchEvent(event)
+  return event
+}
+async function moveReorderPointer(element, point) {
+  await act(async () => {
+    pointer(element, 'pointermove', point)
+    mouse(element, 'mousemove', { clientX: point.x, clientY: point.y, buttons: 0 })
+  })
+  await flushFrames()
+}
+async function approachReorderControl(type, text) {
+  const source = cellWithText(text), sourceBox = source.getBoundingClientRect()
+  await moveReorderPointer(source, center(sourceBox))
+  const control = button(reorderLabel(type)), tableBox = source.closest('table').getBoundingClientRect()
+  expect(control).toBeTruthy()
+  const controlBox = control.getBoundingClientRect(), controlCenter = center(controlBox)
+  expect(controlBox.width).toBe(26); expect(controlBox.height).toBe(26)
+  const gap = type === 'row'
+    ? { x: (controlBox.right + tableBox.left) / 2, y: controlCenter.y }
+    : { x: controlCenter.x, y: (controlBox.bottom + tableBox.top) / 2 }
+  expect(type === 'row' ? tableBox.left - controlBox.right : tableBox.top - controlBox.bottom).toBe(2)
+  const sourceKey = editor.getEditorState().read(() => $getRoot().getFirstChild().getChildren()
+    .flatMap(row => row.getChildren()).find(cell => cell.getTextContent() === text).getKey())
+  const unchanged = () => {
+    expect(button(reorderLabel(type))).toBe(control)
+    expect(control.isConnected).toBe(true)
+    expect(editor.getElementByKey(sourceKey)).toBe(source)
+    expect(source.isConnected).toBe(true)
+  }
+  return { source, sourceBox, control, controlBox, controlCenter, tableBox, gap, unchanged }
+}
+async function dwellInReorderGap(type, text) {
+  const current = await approachReorderControl(type, text), input = editor.getRootElement()
+  expect(input.closest('td, th')).toBeNull()
+  await moveReorderPointer(input, current.gap)
+  current.unchanged()
+  // Separate frames after the gap event expose the old clear-before-entry bug;
+  // no subsequent button event is allowed to cancel the gap's scheduled frame.
+  await flushFrames(); await flushFrames()
+  current.unchanged()
+  return current
+}
+
+test.each([
+  ['row', 'TH', 'A2'], ['col', 'TH', 'A2'], ['row', 'TD', 'B2'], ['col', 'TD', 'B2'],
+])('hover-corridor %s from %s survives a two-pixel gap, ordinary click, drag and undo/redo', async (type, tag, text) => {
+  mockReorderApproachGeometry()
+  const before = snapshot(), originalRows = texts(), baselineHistory = history.undoStack.length
+  const current = await dwellInReorderGap(type, text)
+  expect(current.source.tagName).toBe(tag)
+  await moveReorderPointer(current.control, current.controlCenter)
+  current.unchanged()
+  await act(async () => {
+    const down = pointer(current.control, 'pointerdown', current.controlCenter, 1)
+    expect(down.defaultPrevented).toBe(false)
+    mouse(current.control, 'mousedown', { clientX: current.controlCenter.x, clientY: current.controlCenter.y, button: 0, buttons: 1 })
+    // Model the browser's ordinary activation focus; it must not edit the table.
+    current.control.focus()
+    pointer(current.control, 'pointerup', current.controlCenter)
+    mouse(current.control, 'mouseup', { clientX: current.controlCenter.x, clientY: current.controlCenter.y, button: 0, buttons: 0 })
+    mouse(current.control, 'click', { clientX: current.controlCenter.x, clientY: current.controlCenter.y, button: 0, detail: 1 })
+  })
+  await flushFrames()
+  current.unchanged()
+  expect(snapshot()).toEqual(before)
+  expect(history.undoStack.length).toBe(baselineHistory)
+  const transfer = dataTransfer()
+  await act(async () => {
+    pointer(current.control, 'pointerdown', current.controlCenter, 1)
+    mouse(current.control, 'mousedown', { clientX: current.controlCenter.x, clientY: current.controlCenter.y, button: 0, buttons: 1 })
+    drag(current.control, 'dragstart', transfer)
+  })
+  expect(transfer.effectAllowed).toBe('move')
+  expect(transfer.types).toEqual(['application/x-local-notepad-table-reorder'])
+  await drop(transfer, cellWithText(type === 'row' ? 'C2' : (tag === 'TH' ? 'A3' : 'B3')))
+  const expectedRows = type === 'row'
+    ? (tag === 'TH' ? [originalRows[1], originalRows[2], originalRows[0]] : [originalRows[0], originalRows[2], originalRows[1]])
+    : originalRows.map(row => [row[0], row[2], row[1]])
+  expect(texts()).toEqual(expectedRows)
+  expect(tableJSON().colWidths).toEqual(type === 'row' ? [120, 160, 200] : [120, 200, 160])
+  expect(history.undoStack.length - baselineHistory).toBe(1)
+  const changed = snapshot()
+  await command(UNDO_COMMAND); expect(snapshot()).toEqual(before)
+  await command(REDO_COMMAND); expect(snapshot()).toEqual(changed)
+})
+
+test.each([
+  ['row', 'TH', 'A2'], ['col', 'TH', 'A2'], ['row', 'TD', 'B2'], ['col', 'TD', 'B2'],
+])('hover-corridor diagonal %s approaches cover the complete %s row or column span', async (type, tag, text) => {
+  mockReorderApproachGeometry()
+  const before = snapshot()
+  for (const side of ['start', 'end']) {
+    const current = await approachReorderControl(type, text), rowBox = current.source.closest('tr').getBoundingClientRect()
+    expect(current.source.tagName).toBe(tag)
+    const approach = type === 'row'
+      ? { x: current.tableBox.left - 1, y: side === 'start' ? rowBox.top + 3 : rowBox.bottom - 3 }
+      : { x: side === 'start' ? current.sourceBox.left + 3 : current.sourceBox.right - 3, y: current.tableBox.top - 1 }
+    expect(type === 'row'
+      ? approach.y < current.controlBox.top || approach.y > current.controlBox.bottom
+      : approach.x < current.controlBox.left || approach.x > current.controlBox.right).toBe(true)
+    await moveReorderPointer(editor.getRootElement(), approach)
+    await flushFrames()
+    current.unchanged()
+    await moveReorderPointer(editor.getRootElement(), current.gap)
+    current.unchanged()
+    await moveReorderPointer(current.control, current.controlCenter)
+    current.unchanged()
+  }
+  expect(snapshot()).toEqual(before)
+  expect(history.undoStack).toHaveLength(0)
+})
+
+test.each([
+  ['row', 'outer edge'], ['col', 'outer edge'], ['row', 'other row'], ['col', 'other column'],
+])('hover-corridor %s clears after leaving its bounded approach at %s', async (type, boundary) => {
+  mockReorderApproachGeometry()
+  const before = snapshot(), current = await dwellInReorderGap(type, 'B2')
+  const rowBox = current.source.closest('tr').getBoundingClientRect()
+  const outside = type === 'row'
+    ? { x: boundary === 'outer edge' ? current.controlBox.left - 8 : current.gap.x, y: boundary === 'outer edge' ? current.gap.y : rowBox.bottom + 8 }
+    : { x: boundary === 'outer edge' ? current.gap.x : current.sourceBox.right + 8, y: boundary === 'outer edge' ? current.controlBox.top - 8 : current.gap.y }
+  await moveReorderPointer(editor.getRootElement(), outside)
+  expect(host.querySelector('.table-reorder-handle')).toBeNull()
+  expect(current.control.isConnected).toBe(false)
+  expect(snapshot()).toEqual(before)
+  expect(history.undoStack).toHaveLength(0)
+})
+
+const idleReorderBoundaries = [
+  ['row', 'document A-B-A', async () => { await render({ documentId: 'note-B' }); await render({ documentId: 'note-A' }) }],
+  ['col', 'editability off and on', async () => { await act(async () => editor.setEditable(false)); await act(async () => editor.setEditable(true)) }],
+  ['row', 'content edit', () => mutate(() => $getRoot().getFirstChild().getFirstChild().getFirstChild().getFirstChild().getFirstChild().setTextContent('updated-A1'))],
+  ['col', 'source row deletion', () => mutate(() => $getRoot().getFirstChild().getChildren()[1].remove())],
+  ['row', 'container scroll', async () => { await act(async () => host.querySelector('.editor-container').dispatchEvent(new Event('scroll'))) }],
+  ['col', 'table scroll', async () => { await act(async () => host.querySelector('table').dispatchEvent(new Event('scroll'))) }],
+  ['row', 'window resize', async () => { await act(async () => window.dispatchEvent(new Event('resize'))) }],
+  ['col', 'window blur', async () => { await act(async () => window.dispatchEvent(new Event('blur'))) }],
+  ['row', 'plugin unmount', () => render({ showPlugin: false })],
+]
+test.each(idleReorderBoundaries)('hover-corridor idle %s control is invalidated by %s and cannot reappear from its old gap', async (type, _, transition) => {
+  mockReorderApproachGeometry()
+  const current = await dwellInReorderGap(type, 'B2')
+  await transition()
+  const afterTransition = snapshot()
+  await flushFrames(); await flushFrames()
+  expect(host.querySelector('.table-reorder-handle')).toBeNull()
+  expect(current.control.isConnected).toBe(false)
+  await moveReorderPointer(editor.getRootElement(), current.gap)
+  await moveReorderPointer(current.control, current.controlCenter)
+  expect(host.querySelector('.table-reorder-handle')).toBeNull()
+  expect(snapshot()).toEqual(afterTransition)
+})
