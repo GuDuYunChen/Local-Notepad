@@ -534,9 +534,17 @@ jobs:
           name: local-notepad-windows-0908e77d5e5820f107a8b8e694831baaa280e4b1
           path: .installer-input/4.249.1
 
+      - name: Download exact accepted 4.249.2 installer
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 45939600258
+          name: local-notepad-windows-306eb6b5a4c93ce90b503077e12ebe48c4801e73
+          path: .installer-input/4.249.2
+
       # Check the actual PR installer before the flaky historical-version quit path.
       # Both independent upgrades remain required; neither failure permits installer upload.
-      - name: Verify accepted 4.249.1 to actual current package in-place upgrade
+      - name: Verify accepted 4.249.2 to actual current package in-place upgrade
         shell: pwsh
         run: .\.github\scripts\windows-in-place-upgrade.ps1 -CurrentCandidate
 

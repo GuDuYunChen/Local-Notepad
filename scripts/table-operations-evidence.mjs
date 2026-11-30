@@ -5,7 +5,7 @@ import path from 'node:path'
 import { TABLE_OPERATIONS_BUDGET_MS, TABLE_OPERATIONS_CHECKS, nativeTableContrast, tableFromContent, tableTextRows } from './table-operations-desktop-driver.mjs'
 import { countLexicalCharacters } from '../src/utils/lexicalText.js'
 
-export const TABLE_OPERATIONS_VERSION = '4.249.2'
+export const TABLE_OPERATIONS_VERSION = '4.249.3'
 export const TABLE_OPERATIONS_REPORT = 'table-operations.json'
 export const TABLE_OPERATIONS_SOURCES = Object.freeze([
   'scripts/table-operations-desktop-driver.mjs', 'scripts/run-table-operations-desktop.mjs', 'scripts/table-operations-evidence.mjs',
@@ -392,10 +392,95 @@ export function validateTableOperationsReport(report, { commit, verifier = commi
       assert.equal(input.button, 'left', 'Chromium drag movement requires button:left in addition to buttons:1')
     }
   })
+  assert.deepEqual(report.handleApproaches.map(approach => approach.kind), ['row', 'col'])
+  const xy = point => ({ x: point.x, y: point.y })
+  const inside = (point, rect) => point.x > rect.left && point.x < rect.right && point.y > rect.top && point.y < rect.bottom
+  for (const approach of report.handleApproaches) {
+    assert.equal(approach.complete, true); assert.equal(approach.observerReleased, true)
+    assert.equal(approach.error, undefined); assert.equal(approach.cleanupError, undefined)
+    assert.equal(approach.row, 0); assert.equal(approach.column, 0)
+    assert.equal(approach.contentBefore, content('styled')); assert.equal(approach.contentAfter, approach.contentBefore)
+    assert.equal(approach.sha256, tableOperationsHash(approach.contentAfter))
+    const inputs = inputRange(approach)
+    assert.deepEqual(inputs.map(input => [input.method, input.type]), [
+      ['Input.dispatchMouseEvent', 'mouseMoved'], ['Input.dispatchMouseEvent', 'mouseMoved'],
+      ['Input.dispatchMouseEvent', 'mouseMoved'], ['Input.dispatchMouseEvent', 'mousePressed'], ['Input.dispatchMouseEvent', 'mouseReleased'],
+    ])
+    assert.deepEqual(inputs.map(input => [input.buttons, input.button]), [[0, 'none'], [0, 'none'], [0, 'none'], [1, 'left'], [0, 'left']])
+    assert.equal(inputs[3].clickCount, 1); assert.equal(inputs[4].clickCount, 1)
+    const points = [approach.source, approach.gutter, approach.target, approach.target, approach.target]
+    assert.deepEqual(inputs.map(xy), points.map(xy))
+    assert.deepEqual(approach.stages.map(view => view.stage), ['cell', 'gutter', 'hovered', 'pressed', 'clicked'])
+    const initial = approach.stages[0]
+    let previousEvents = [], lastFrame = -1
+    for (const [index, view] of approach.stages.entries()) {
+      assert.equal(view.afterInput, inputs[index].sequence, 'Hover observation must follow its own native input')
+      assert.equal(view.row, approach.row); assert.equal(view.column, approach.column); assert.equal(view.text, 'R1C1')
+      assert.equal(view.eventOverflow, false); assert.ok(view.events.length <= 128)
+      assert.equal(view.editable, 'true'); assert.equal(view.connected, true); assert.equal(view.sameCell, true); assert.equal(view.sameHandle, true)
+      assert.equal(view.disabled, false); assert.equal(view.draggable, true); assert.equal(view.hovered, index >= 2)
+      assert.deepEqual(xy(view.point), xy(points[index])); assert.equal(view.point.hit, ['cell', 'container', 'handle', 'handle', 'handle'][index])
+      for (const name of ['table', 'cell', 'handle']) {
+        const rect = view[name]
+        for (const field of ['left', 'right', 'top', 'bottom', 'width', 'height']) assert.ok(Number.isFinite(rect[field]))
+        assert.ok(rect.width > 0 && rect.height > 0)
+        assert.ok(Math.abs(rect.right - rect.left - rect.width) < 0.000001 && Math.abs(rect.bottom - rect.top - rect.height) < 0.000001)
+        assert.deepEqual(rect, initial[name], 'The Table handle or its source moved while hovered or pressed')
+      }
+      assert.ok(Number.isFinite(view.viewport.width) && Number.isFinite(view.viewport.height))
+      assert.ok(view.point.x >= 0 && view.point.x < view.viewport.width && view.point.y >= 0 && view.point.y < view.viewport.height)
+      assert.equal(view.frameTimes.length, 2)
+      for (const frame of view.frameTimes) { assert.ok(Number.isFinite(frame) && frame > lastFrame); lastFrame = frame }
+      assert.ok(view.events.length >= previousEvents.length); assert.deepEqual(view.events.slice(0, previousEvents.length), previousEvents)
+      for (const event of view.events) {
+        assert.equal(event.trusted, true, 'Synthetic events cannot establish native hover or click acceptance')
+        assert.ok(['mouseout', 'mouseover', 'mousemove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].includes(event.type))
+        assert.ok(Number.isFinite(event.x) && Number.isFinite(event.y))
+      }
+      previousEvents = view.events
+    }
+    assert.ok(inside(approach.source, initial.cell)); assert.ok(inside(approach.target, initial.handle))
+    assert.deepEqual(xy(approach.target), { x: (initial.handle.left + initial.handle.right) / 2, y: (initial.handle.top + initial.handle.bottom) / 2 })
+    if (approach.kind === 'row') {
+      assert.ok(initial.handle.right < initial.table.left)
+      assert.deepEqual(xy(approach.gutter), { x: (initial.handle.right + initial.table.left) / 2, y: approach.target.y })
+    } else {
+      assert.ok(initial.handle.bottom < initial.table.top)
+      assert.deepEqual(xy(approach.gutter), { x: approach.target.x, y: (initial.handle.bottom + initial.table.top) / 2 })
+    }
+    const stageEvents = index => approach.stages[index].events.slice(approach.stages[index - 1].events.length)
+    const transition = (index, from, to) => {
+      const events = stageEvents(index), expected = [['mouseout', from, to], ['mouseover', to, from], ['mousemove', to]]
+      let last = -1
+      for (const [type, target, relatedTarget] of expected) {
+        const found = events.findIndex((event, offset) => offset > last && event.type === type && event.target === target &&
+          (relatedTarget === undefined || event.relatedTarget === relatedTarget) && event.buttons === 0)
+        assert.ok(found > last, 'Native Table hover transition is missing or out of order')
+        assert.ok(Math.abs(events[found].x - points[index].x) <= 1 && Math.abs(events[found].y - points[index].y) <= 1,
+          'Native Table hover event coordinates must match the observed gutter or handle')
+        last = found
+      }
+    }
+    transition(1, 'cell', 'container'); transition(2, 'container', 'handle')
+    for (const [index, types, buttons] of [[3, ['pointerdown', 'mousedown'], 1], [4, ['pointerup', 'mouseup', 'click'], 0]]) {
+      const events = stageEvents(index)
+      assert.deepEqual(events.map(event => event.type), types, 'Native handle click must retain pointer/compatibility mouse ordering')
+      for (const event of events) {
+        assert.equal(event.target, 'handle'); assert.equal(event.button, 0); assert.equal(event.buttons, buttons)
+        assert.ok(Math.abs(event.x - approach.target.x) <= 1 && Math.abs(event.y - approach.target.y) <= 1)
+      }
+    }
+    assert.equal(approach.saveInputStart, approach.inputEnd)
+    keyInputs(inputRange(approach, 'saveInput'), 's', 83, 2)
+  }
   assert.deepEqual(report.nativeDrags.map(drag => drag.kind), ['row', 'col'])
   for (const drag of report.nativeDrags) {
+    const approach = report.handleApproaches.find(approach => approach.kind === drag.kind)
+    assert.equal(drag.inputStart, approach.saveInputEnd)
+    assert.deepEqual(xy(drag.source), xy(approach.target))
     assert.equal(drag.completed, true)
     const inputs = inputRange(drag)
+    assert.deepEqual(xy(inputs[0]), xy(approach.source))
     assert.deepEqual(inputs.map(input => [input.method, input.type]), [
       ['Input.dispatchMouseEvent', 'mouseMoved'], ['Input.dispatchMouseEvent', 'mouseMoved'],
       ['Input.dispatchMouseEvent', 'mousePressed'], ['Input.dispatchMouseEvent', 'mouseMoved'],
