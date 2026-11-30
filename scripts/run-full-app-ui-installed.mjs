@@ -21,6 +21,7 @@ import { FULL_APP_GROUPS, FULL_APP_MATRIX, FULL_APP_PRODUCT_SOURCE_FILES, FULL_A
 import { createFullAppEvidenceWriter, fullAppEvidenceFingerprint } from './full-app-ui-storage.mjs'
 import { fullAppOwnedOptionRequest, prepareFullAppOwnedOptionPointer } from './full-app-ui-shared.mjs'
 import { createFullAppCapturePaint } from './full-app-ui-capture-paint.mjs'
+import { readGitSourceObjects } from './full-app-ui-git-sources.mjs'
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url))
 const VERSION = '4.249.2'
@@ -40,7 +41,6 @@ const sourceFingerprint = filename => {
   const bytes = Buffer.from(canonical(filename), 'utf8')
   return { filename: path.basename(filename), bytes: bytes.length, sha256: sha(bytes), canonicalization: 'git-LF' }
 }
-const git = (...args) => execFileSync('git', ['-C', ROOT, ...args], { encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 1024 }).trim()
 
 export function validateFullAppOriginalInstallation({ pin, original, accepted, sourceProof, currentApplication }) {
   assert.equal(pin.current.version, VERSION)
@@ -68,19 +68,30 @@ export function validateFullAppOriginalInstallation({ pin, original, accepted, s
   return true
 }
 
-function sourceIdentity(pin, sourceProof, ledger) {
+export function sourceIdentity(pin, sourceProof, ledger, { root = ROOT } = {}) {
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 1024 }).trim()
   assert.equal(git('rev-parse', '--verify', 'HEAD'), process.env.GITHUB_SHA)
-  const productTree = git('rev-parse', pin.product + '^{tree}')
+  const applicationPaths = ['src', 'electron', 'server', 'package.json', 'package-lock.json', 'vite.config.js']
+  const pageSources = fullAppProductPageSources(ledger)
+  const request = (commit, file, type = 'blob') => ({ expression: commit + ':' + file, type })
+  const objects = readGitSourceObjects(root, [
+    { expression: pin.product + '^{tree}', type: 'tree' },
+    ...applicationPaths.flatMap(file => [pin.product, process.env.GITHUB_SHA]
+      .map(commit => request(commit, file, ['src', 'electron', 'server'].includes(file) ? 'tree' : 'blob'))),
+    ...FULL_APP_UI_VERIFIER_SOURCES.map(file => request(process.env.GITHUB_SHA, file)),
+    ...pageSources.map(file => request(pin.product, file)),
+    ...FULL_APP_RUNTIME_SOURCE_FILES.map(file => request(pin.product, file)),
+  ])
+  const productTree = objects.get(pin.product + '^{tree}')
   assert.equal(ledger.productSource.commit, pin.product); assert.equal(ledger.productSource.tree, productTree)
   assert.equal(ledger.productSource.dirty, false)
-  const applicationPaths = ['src', 'electron', 'server', 'package.json', 'package-lock.json', 'vite.config.js']
   const productPaths = Object.fromEntries(applicationPaths.map(file => {
-    const expected = git('rev-parse', pin.product + ':' + file)
-    assert.equal(git('rev-parse', process.env.GITHUB_SHA + ':' + file), expected, 'Verifier altered a product application path: ' + file)
+    const expected = objects.get(pin.product + ':' + file)
+    assert.equal(objects.get(process.env.GITHUB_SHA + ':' + file), expected, 'Verifier altered a product application path: ' + file)
     return [file, expected]
   }))
   assert.equal(git('status', '--porcelain', '--untracked-files=all', '--', ...applicationPaths), '', 'Product application paths must remain clean')
-  const supplement = readJSON(path.join(ROOT, PRODUCT_SOURCE_FILE))
+  const supplement = readJSON(path.join(root, PRODUCT_SOURCE_FILE))
   assert.equal(supplement.schemaVersion, 1); assert.equal(supplement.productCommit, pin.product)
   assert.deepEqual(Object.keys(supplement.sourceFiles).sort(), [...FULL_APP_UI_PRODUCT_SOURCES].sort())
   const originalCore = 'scripts/installer-lifecycle-core.mjs'
@@ -88,9 +99,9 @@ function sourceIdentity(pin, sourceProof, ledger) {
     assert.match(supplement.sourceFiles[file] || '', /^[a-f0-9]{40}$/)
     if (file === originalCore) {
       assert.equal(supplement.sourceFiles[file], sourceProof.originalCore)
-      assert.equal(blob(canonical(path.join(ROOT, file))), sourceProof.preparedCore,
+      assert.equal(blob(canonical(path.join(root, file))), sourceProof.preparedCore,
         'Original generated lifecycle core no longer matches its retained source proof')
-    } else assert.equal(blob(canonical(path.join(ROOT, file))), supplement.sourceFiles[file], 'Product helper changed: ' + file)
+    } else assert.equal(blob(canonical(path.join(root, file))), supplement.sourceFiles[file], 'Product helper changed: ' + file)
   }
   const reused = {
     'scripts/native-ui-select.mjs': 'nativeUiSelectBlob',
@@ -103,15 +114,14 @@ function sourceIdentity(pin, sourceProof, ledger) {
   }
   for (const [file, key] of Object.entries(reused)) assert.equal(supplement.sourceFiles[file], pin[key])
   const verifier = Object.fromEntries(FULL_APP_UI_VERIFIER_SOURCES.map(file => {
-    const expected = git('rev-parse', process.env.GITHUB_SHA + ':' + file)
-    assert.equal(blob(canonical(path.join(ROOT, file))), expected, 'Verifier-owned source changed after checkout: ' + file)
+    const expected = objects.get(process.env.GITHUB_SHA + ':' + file)
+    assert.equal(blob(canonical(path.join(root, file))), expected, 'Verifier-owned source changed after checkout: ' + file)
     return [file, expected]
   }))
-  const pageSources = fullAppProductPageSources(ledger)
   const actualPageDetails = {}
   const actualPages = Object.fromEntries(pageSources.map(file => {
-    const expected = git('rev-parse', pin.product + ':' + file)
-    const filename = path.join(ROOT, file), workspaceBytes = readFileSync(filename)
+    const expected = objects.get(pin.product + ':' + file)
+    const filename = path.join(root, file), workspaceBytes = readFileSync(filename)
     // Match the exact Git object bytes, whether Git stores LF or original CRLF.
     // A Windows checkout may only use its existing newline canonicalization;
     // neither candidate is accepted unless its complete Git blob matches P.
@@ -121,8 +131,8 @@ function sourceIdentity(pin, sourceProof, ledger) {
     return [file, expected]
   }))
   const runtime = Object.fromEntries(FULL_APP_RUNTIME_SOURCE_FILES.map(file => {
-    const expected = git('rev-parse', pin.product + ':' + file)
-    assert.equal(blob(canonical(path.join(ROOT, file))), expected, 'Typed fixture parser or schema differs from pinned product: ' + file)
+    const expected = objects.get(pin.product + ':' + file)
+    assert.equal(blob(canonical(path.join(root, file))), expected, 'Typed fixture parser or schema differs from pinned product: ' + file)
     return [file, expected]
   }))
   const identity = { productCommit: pin.product, productTree, productPaths,

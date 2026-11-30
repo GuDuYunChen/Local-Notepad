@@ -2381,7 +2381,57 @@ test('v2 C09 the actual capture producer and unchanged canonical validator consu
     const missing = storageJSON(loaded.report.fullAppUi)
     missing.scenes.at(-1).rawSamples = missing.scenes.at(-1).rawSamples.filter(sample => sample.phase !== 'after-capture')
     assert.throws(() => validateFullAppUiEvidence(missing, ledger))
-    const currentValidatorSource = readFileSync(new URL('./full-app-ui-evidence.mjs', import.meta.url), 'utf8')
+    const validatorWithGitSources = readFileSync(new URL('./full-app-ui-evidence.mjs', import.meta.url), 'utf8')
+    // Invert only the two source bindings appended for the immutable Git batch.
+    // Their exact final position and reversible insertion leave every historical
+    // release/paint/decorator hash guard below unchanged.
+    const verifierDeclaration = 'export const FULL_APP_VERIFIER_SOURCE_FILES = Object.freeze([\n'
+    const addedGitSources = "  'scripts/full-app-ui-git-sources.mjs', 'scripts/full-app-ui-git-sources.node.mjs',\n"
+    const retainedPaintSources = "  'scripts/full-app-ui-capture-paint.mjs', 'scripts/full-app-ui-capture-paint.node.mjs',\n"
+    const verifierBoundary = '])\nexport const FULL_APP_MATRIX = Object.freeze('
+    const previousVerifierTail = retainedPaintSources + verifierBoundary
+    const currentVerifierTail = retainedPaintSources + addedGitSources + verifierBoundary
+    const restoreGitSourceBindings = source => {
+      const current = source.replace(/\r\n/g, '\n')
+      assert.equal(current.split(verifierDeclaration).length - 1, 1)
+      assert.equal(current.split(addedGitSources).length - 1, 1)
+      assert.equal(current.split(currentVerifierTail).length - 1, 1)
+      assert.equal(current.split(previousVerifierTail).length - 1, 0)
+      for (const entry of ["'scripts/full-app-ui-git-sources.mjs'", "'scripts/full-app-ui-git-sources.node.mjs'"]) {
+        assert.equal(current.split(entry).length - 1, 1)
+      }
+      const start = current.indexOf(verifierDeclaration), boundary = current.indexOf(verifierBoundary, start)
+      assert.ok(boundary > start)
+      assert.equal(current.indexOf(currentVerifierTail) + currentVerifierTail.length,
+        boundary + verifierBoundary.length, 'Git source bindings must remain the exact final verifier-list insertion')
+      const previous = current.replace(currentVerifierTail, previousVerifierTail)
+      assert.equal(previous.split(addedGitSources).length - 1, 0)
+      assert.equal(previous.split(previousVerifierTail).length - 1, 1)
+      assert.equal(previous.replace(previousVerifierTail, currentVerifierTail), current)
+      return previous
+    }
+    const currentValidatorSource = restoreGitSourceBindings(validatorWithGitSources)
+    const currentWithGitLF = validatorWithGitSources.replace(/\r\n/g, '\n')
+    for (const newline of ['\n', '\r\n']) {
+      const source = currentWithGitLF.replace(/\n/g, newline)
+      assert.equal(restoreGitSourceBindings(source), currentValidatorSource)
+      const added = addedGitSources.replace(/\n/g, newline), paint = retainedPaintSources.replace(/\n/g, newline)
+      const declaration = verifierDeclaration.replace(/\n/g, newline)
+      for (const changed of [
+        source.replace(added, ''), source.replace(added, added + added),
+        source.replace(added, added.replace('git-sources.mjs', 'git-sources-changed.mjs')),
+        source.replace(added, added.replace('git-sources.node.mjs', 'git-sources-changed.node.mjs')),
+        source.replace(added, "  'scripts/full-app-ui-git-sources.node.mjs', 'scripts/full-app-ui-git-sources.mjs'," + newline),
+        source.replace(added, '  ' + added), source.replace(added, added.replace(',' + newline, newline)),
+        source.replace(paint + added, added + paint), source.replace(added, '') + added,
+        source.replace(added, '').replace(declaration, declaration + added),
+        source + "'scripts/full-app-ui-git-sources.mjs'" + newline,
+        source + "'scripts/full-app-ui-git-sources.node.mjs'" + newline,
+      ]) {
+        assert.notEqual(changed, source)
+        assert.throws(() => restoreGitSourceBindings(changed), { code: 'ERR_ASSERTION' })
+      }
+    }
     // Invert only the two explicit release-version assertions; all original
     // canonical source hashes below remain byte-for-byte historical guards.
     const releaseStatements = [
