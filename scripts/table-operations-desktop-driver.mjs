@@ -156,6 +156,54 @@ export function observeTableSearchRange(query, fromHighlight) {
     count: panel?.querySelector('.search-count')?.textContent || null }
 }
 
+// Hold the actual DOM objects without changing a product attribute or global.
+// Document capture observes Chromium's trusted transition/click events before
+// editor listeners run; it never cancels or manufactures an input event.
+export function trackTableReorderHandle(selector, row, column) {
+  const roots = document.querySelectorAll('.editor-input'), root = roots.length === 1 ? roots[0] : null
+  const table = root?.querySelector('table'), cell = table?.rows[row]?.cells[column]
+  const container = root?.closest('.editor-container'), controls = container?.querySelectorAll(selector)
+  if (!cell || controls?.length !== 1) throw new Error('Native Table hover source or handle is missing or ambiguous')
+  const control = controls[0], events = []
+  let overflow = false
+  const classify = target => {
+    if (!(target instanceof Node)) return 'outside'
+    if (control.contains(target)) return 'handle'
+    if (cell.contains(target)) return 'cell'
+    if (table.contains(target)) return 'table'
+    if (target.closest?.('table')) return 'other-table'
+    return container.contains(target) ? 'container' : 'outside'
+  }
+  const types = ['mouseout', 'mouseover', 'mousemove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dragstart']
+  const listener = event => {
+    if (events.length >= 128) { overflow = true; return }
+    events.push({ type: event.type, trusted: event.isTrusted, target: classify(event.target),
+      relatedTarget: classify(event.relatedTarget), x: event.clientX, y: event.clientY, buttons: event.buttons, button: event.button })
+  }
+  types.forEach(type => document.addEventListener(type, listener, true))
+  return { root, table, cell, container, control, selector, row, column, events, classify, overflow: () => overflow,
+    stop() { types.forEach(type => document.removeEventListener(type, listener, true)) } }
+}
+
+export function observeTableReorderHandle(point) {
+  const { root, table, cell, container, control, selector, row, column, events, classify } = this
+  const rect = element => {
+    const value = element.getBoundingClientRect()
+    return { left: value.left, right: value.right, top: value.top, bottom: value.bottom, width: value.width, height: value.height }
+  }
+  const controls = container.querySelectorAll(selector), hit = document.elementFromPoint(point.x, point.y)
+  return {
+    row, column, text: cell.textContent, editable: root.getAttribute('contenteditable'),
+    connected: root.isConnected && table.isConnected && cell.isConnected && control.isConnected,
+    sameCell: table.rows[row]?.cells[column] === cell && root.contains(table),
+    sameHandle: controls.length === 1 && controls[0] === control,
+    disabled: control.matches(':disabled') || control.getAttribute('aria-disabled') === 'true',
+    draggable: control.draggable, hovered: control.matches(':hover'),
+    table: rect(table), cell: rect(cell), handle: rect(control), viewport: { width: innerWidth, height: innerHeight },
+    point: { x: point.x, y: point.y, hit: classify(hit) }, events: events.slice(), eventOverflow: this.overflow(),
+  }
+}
+
 // This driver is shared by packaged and installed applications. It never reads
 // private Lexical state, dispatches synthetic Table/input events, sets input
 // values, or replaces transport/timers. Library refresh is the existing setup
@@ -535,7 +583,89 @@ export async function verifyTableOperationsDesktop(context) {
   assert.equal(report.styledView.rows[0][1].background, 'rgb(207, 244, 252)')
   await capture('table-native-styled.png'); mark('cell-background-header-striping-and-frozen-state')
 
+  const nativeHandleApproach = async (kind, row, column) => {
+    const selector = '.table-reorder-handle.' + kind
+    const receipt = { kind, row, column, inputStart: report.nativeInputs.length, inputEnd: null,
+      stages: [], observerReleased: false, complete: false }
+    report.handleApproaches ||= []; report.handleApproaches.push(receipt); save()
+    receipt.contentBefore = await body()
+    receipt.source = await point(cellSelector(row, column))
+    await move(receipt.source); await settle()
+    let objectId, failure
+    try {
+      const tracked = await cdp.send('Runtime.evaluate', {
+        expression: `(${trackTableReorderHandle.toString()})(${q(selector)},${row},${column})`, returnByValue: false,
+      })
+      objectId = tracked.result?.objectId
+      assert.equal(tracked.exceptionDetails, undefined, q(tracked.exceptionDetails))
+      assert.ok(objectId, 'Native Table hover observation did not retain the original DOM handle')
+      const observeHandle = async (stage, target) => {
+        const result = await cdp.send('Runtime.callFunctionOn', { objectId, awaitPromise: true, returnByValue: true,
+          functionDeclaration: `async function(point) {
+            const frameTimes=[]
+            for(let frame=0;frame<2;frame++)frameTimes.push(await new Promise(resolve=>requestAnimationFrame(resolve)))
+            return {...(${observeTableReorderHandle.toString()}).call(this,point),frameTimes}
+          }`, arguments: [{ value: target }] })
+        assert.equal(result.exceptionDetails, undefined, q(result.exceptionDetails))
+        const view = { stage, afterInput: report.nativeInputs.length, ...result.result?.value }
+        receipt.stages.push(view); save()
+        assert.equal(view.connected, true, 'Native Table handle disappeared while approaching or clicking it')
+        assert.equal(view.eventOverflow, false, 'Native Table hover observation exceeded its event bound')
+        assert.equal(view.sameCell, true); assert.equal(view.sameHandle, true, 'Native Table hover replaced the original handle')
+        assert.equal(view.editable, 'true'); assert.equal(view.disabled, false); assert.equal(view.draggable, true)
+        for (const geometry of ['table', 'cell', 'handle']) assert.deepEqual(view[geometry], receipt.stages[0][geometry])
+        return view
+      }
+      const cell = await observeHandle('cell', receipt.source)
+      assert.equal(cell.point.hit, 'cell')
+      const center = { x: (cell.handle.left + cell.handle.right) / 2, y: (cell.handle.top + cell.handle.bottom) / 2 }
+      const gap = kind === 'row' ? cell.table.left - cell.handle.right : cell.table.top - cell.handle.bottom
+      assert.ok(gap > 0, 'The native Table approach must cross the actual outside gap')
+      receipt.gutter = kind === 'row' ? { x: cell.handle.right + gap / 2, y: center.y } : { x: center.x, y: cell.handle.bottom + gap / 2 }
+      receipt.target = center; save()
+      await move(receipt.gutter)
+      const gutter = await observeHandle('gutter', receipt.gutter)
+      assert.equal(gutter.point.hit, 'container'); assert.equal(gutter.hovered, false)
+      await move(center)
+      const hovered = await observeHandle('hovered', center)
+      assert.equal(hovered.point.hit, 'handle'); assert.equal(hovered.hovered, true)
+      await press(center)
+      const pressed = await observeHandle('pressed', center)
+      assert.equal(pressed.point.hit, 'handle'); assert.equal(pressed.hovered, true)
+      await release(center)
+      const clicked = await observeHandle('clicked', center)
+      assert.equal(clicked.point.hit, 'handle'); assert.equal(clicked.hovered, true)
+      assert.ok(clicked.events.some(event => event.type === 'click' && event.trusted && event.target === 'handle'), 'Native handle click was not delivered to the original control')
+      assert.ok(clicked.events.every(event => event.type !== 'dragstart'), 'An ordinary handle click unexpectedly started a drag')
+      receipt.inputEnd = report.nativeInputs.length; save()
+    } catch (error) {
+      failure = error; receipt.error = String(error.message || error); save(); throw error
+    } finally {
+      if (objectId) {
+        try {
+          try {
+            const stopped = await cdp.send('Runtime.callFunctionOn', { objectId, functionDeclaration: 'function(){this.stop();return true}', returnByValue: true })
+            assert.equal(stopped.exceptionDetails, undefined, q(stopped.exceptionDetails)); assert.equal(stopped.result?.value, true)
+          } finally { await cdp.send('Runtime.releaseObject', { objectId }) }
+          receipt.observerReleased = true
+        } catch (error) {
+          receipt.cleanupError = String(error.message || error)
+          if (!failure) throw error
+        } finally { save() }
+      }
+    }
+    receipt.saveInputStart = report.nativeInputs.length
+    await key('s', 83, 2)
+    receipt.saveInputEnd = report.nativeInputs.length
+    await clean()
+    receipt.contentAfter = await body(); receipt.sha256 = hash(receipt.contentAfter); save()
+    assert.equal(receipt.contentAfter, receipt.contentBefore, 'Approaching and clicking a Table drag handle changed the complete saved document')
+    assert.equal(receipt.contentAfter, styled)
+    receipt.complete = true; save()
+  }
+
   const nativeDrag = async (kind, fromRow, fromCol, toRow, toCol) => {
+    await nativeHandleApproach(kind, fromRow, fromCol)
     const receipt = { kind, inputStart: report.nativeInputs.length, intercepted: [], completed: false }
     report.nativeDrags ||= []; report.nativeDrags.push(receipt); save()
     const sourceCell = await point(cellSelector(fromRow, fromCol))

@@ -27,9 +27,9 @@ function pinFixture() {
   Object.assign(pin, { product, previous: { ...ACCEPTED_READING_SEED }, previousSource: { ...ACCEPTED_READING_SEED_SOURCE },
     current: { version: SHORTCUT_MANAGEMENT_VERSION, bytes: 1001, sha256: sha('synthetic shortcut installer contract input') },
     currentSource: { run: 100, artifact: 200, name: 'local-notepad-windows-' + product },
-    importBlob: '75871a8635f47f16286981bf55c0c86f5feee112',
-    importEvidenceBlob: 'fcba7a85f091b62a6e8748318f766ca021a93efd',
-    importEvidenceTestsBlob: 'ca42c12a3a70060d5c0dda26c7789759e854a700',
+    importBlob: 'fdb3f21302f3a4c99d4faf7300a7f6332c6eb529',
+    importEvidenceBlob: '2cc6f190c11604421196471a2e9b408e0ff99d6b',
+    importEvidenceTestsBlob: '327dd57ad132e386ba3143450951f30bb77a1801',
     readingEvidenceBlob: blob(source('reading-mode-desktop-evidence.mjs')),
     nativeUiSelectBlob: blob(source('native-ui-select.mjs').replace(/\r\n/g, '\n')),
     historyDriverBlob: blob(source('check-version-history-desktop.mjs')) })

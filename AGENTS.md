@@ -1,3 +1,26 @@
+# Current repair: Table hover handle reachability / 4.249.3 candidate
+
+Accepted master is `60c1fea7458f787a84bbca1746f1e493d9e19e78` (4.249.2,
+PR33 accepted). The user now reports that the visible row and column reorder
+handles cannot be reached with the pointer. Work on
+`fix/table-hover-handle-reachability`; read
+`docs/LOCAL_TABLE_HOVER_HANDLES_4_249_3.md`. Older current headings below are
+retained history, not unfinished modules or current accepted identities.
+
+Repair the existing handle approach and preserve drag ownership, source identity,
+undo/redo, document/read-only cancellation and the whole-note save policy.
+Keep Lexical/Ant Design, schema14 and dependency versions unchanged. Preserve
+all original assertions, failed evidence, complete local/product CI gates,
+independent Windows installation lifecycle, all native matrices and budgets.
+Add actual native gutter dwell, hit-target and click/drag evidence; a mocked
+component rectangle is not native visibility or hit-testing acceptance.
+
+The explicit patch version is 4.249.3. Current upgrade starts from the accepted
+4.249.2 installer; retain all historical installers and the independent
+4.248.0-to-4.248.1 upgrade. Only complete current-source/current-binary evidence
+and independent review permit merge. Keep main at its accepted identity and
+record final acceptance in the PR/evidence, not a status-only source commit.
+
 # Current module: complete Notepad Table operations / 4.249.2 candidate
 
 The user explicitly selected the whole Notepad Table workflow. Accepted master

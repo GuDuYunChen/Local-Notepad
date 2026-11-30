@@ -11,9 +11,9 @@ if($CurrentCandidate){
  $candidateInput=($verified -join [Environment]::NewLine)|ConvertFrom-Json
  if(!$candidateInput.inputVerified){throw 'Current candidate installer has no verified build identity.'}
  $oldVersion=$candidateInput.previousVersion;$newVersion=$candidateInput.current.version
- $oldExpected='50adde837f1e6891c22b09de86dc8e5b66ee3e3bf23f2e11b9582b9cfaadf9f5'
+ $oldExpected='7028d386e3e90038b5eb4adfcae474278cf9c0307518ff1435e40def6134d6b8'
  $newExpected=$candidateInput.current.sha256
- $old=Get-Item -LiteralPath (Join-Path $root '.installer-input\4.249.1\Notepad-4.249.1-Setup.exe')
+ $old=Get-Item -LiteralPath (Join-Path $root '.installer-input\4.249.2\Notepad-4.249.2-Setup.exe')
  $new=Get-Item -LiteralPath (Join-Path $root ('release\'+$candidateInput.current.filename))
  $installName='notepad-current-upgrade-install';$outputName='test-results\current-in-place-upgrade'
 }else{

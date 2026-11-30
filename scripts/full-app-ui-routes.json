@@ -3,18 +3,18 @@
   "scope": "installed-actual-app-page-matrix",
   "sourceScope": "control-source entry coverage with declared states; not every possible failure combination",
   "productSource": {
-    "commit": "306eb6b5a4c93ce90b503077e12ebe48c4801e73",
-    "tree": "3a2c189dfeea64cfb3e38d94df134bd539b53553",
+    "commit": "aa4aae0fc7d4eeeda5e3952bb541dd1f12b7f438",
+    "tree": "e30507454ef83cefd651d33529800ff65570e2e2",
     "dirty": false
   },
   "inventory": {
     "file": "inventory.json",
-    "sha256": "7af8719817199fb2962f7ce4f5750c6351c5f03374d5f70852af78fd106a77d8",
+    "sha256": "8f638f550a2de7b76d5782e783d98602538fa14ffe2edf1d21cfabe8e4050ca5",
     "originalDirty": false,
     "currentCodeFilesHashRevalidated": 355,
     "currentControlsFiles": 135,
-    "sourceCommit": "adf6d4f6937782a388620750000edc554432e556",
-    "sourceTree": "3a2c189dfeea64cfb3e38d94df134bd539b53553",
+    "sourceCommit": "aa4aae0fc7d4eeeda5e3952bb541dd1f12b7f438",
+    "sourceTree": "e30507454ef83cefd651d33529800ff65570e2e2",
     "currentStylesheetsHashRevalidated": 98
   },
   "matrix": [
@@ -2330,9 +2330,9 @@
     },
     {
       "file": "src/components/Editor/plugins/TableReorderPlugin.jsx",
-      "bytes": 11341,
-      "sha256": "743e71424ccea41a4ddd37aa5897d3bf4011cf27379f53fafab201a6e424048e",
-      "blob": "8e9b4a74ceca0159a6b7674ffb9f38f2795ed681",
+      "bytes": 13573,
+      "sha256": "3823ffebf891ef7a8ea19a876d4645a18037c54d1d48807af64f52cda3218905",
+      "blob": "73171d66e6e5a27e05c220769cc8998adf39b515",
       "classification": "shared-or-browser-semantic-helper",
       "reason": "Existing data-ui-native=editor-pointer-handle draggable row/column buttons retain real HTML drag-and-drop and colspan disabling semantics. They are documented native editor pointer handles, not unmigrated ordinary controls or an independent settings page; no drag acceptance is claimed here.",
       "routeIds": [],

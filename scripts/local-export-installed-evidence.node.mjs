@@ -30,9 +30,9 @@ function pinFixture() {
     currentSource: { run: 100, artifact: 200, name: 'local-notepad-windows-' + product,
       headSha: 'c'.repeat(40), branch: 'feature/local-export-2f102-closure', repositoryId: 1105107817,
       archiveBytes: 5000, archiveSha256: sha('synthetic archive') },
-    importBlob: '75871a8635f47f16286981bf55c0c86f5feee112',
-    importEvidenceBlob: 'fcba7a85f091b62a6e8748318f766ca021a93efd',
-    importEvidenceTestsBlob: 'ca42c12a3a70060d5c0dda26c7789759e854a700',
+    importBlob: 'fdb3f21302f3a4c99d4faf7300a7f6332c6eb529',
+    importEvidenceBlob: '2cc6f190c11604421196471a2e9b408e0ff99d6b',
+    importEvidenceTestsBlob: '327dd57ad132e386ba3143450951f30bb77a1801',
     nativeUiSelectBlob: blob(source('native-ui-select.mjs').replace(/\r\n/g, '\n')),
     historyDriverBlob: blob(source('check-version-history-desktop.mjs')), readingEvidenceBlob: blob(source('reading-mode-desktop-evidence.mjs')) })
   for (const [file, key] of Object.entries({ ...SHORTCUT_INSTALLATION_SOURCES, ...LOCAL_EXPORT_INSTALLATION_SOURCES })) pin[key] = blob(source(file))

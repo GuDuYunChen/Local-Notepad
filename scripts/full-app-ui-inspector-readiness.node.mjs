@@ -92,7 +92,7 @@ assert.ok([
 const withoutPreparedCapturePaint = text => {
   // Invert only the unique current release declaration before the unchanged
   // reviewed paint/speed identity chain. Executed closures keep the raw source.
-  const currentVersion = "const VERSION = '4.249.2'"
+  const currentVersion = "const VERSION = '4.249.3'"
   const previousVersion = "const VERSION = '4.249.0'"
   const currentSource = text.replace(/\r\n/g, '\n')
   assert.equal(currentSource.split(currentVersion).length - 1, 1)
@@ -150,9 +150,9 @@ const releaseIdentitySource = runnerSource.replace(/\r\n/g, '\n')
 const releaseFingerprint = value => sha(withoutPreparedCapturePaint(value).replace(fastCaptureLine, originalCaptureLine))
 for (const current of [releaseIdentitySource, releaseIdentitySource.replace(/\n/g, '\r\n')]) {
   assert.equal(releaseFingerprint(current), 'eaf27dadcdc8a8544fefb02f78e87ad8ed0e8a853358d7a124a777f3ac6b9091')
-  const statement = "const VERSION = '4.249.2'"
+  const statement = "const VERSION = '4.249.3'"
   for (const replacement of ['', statement + '\n' + statement,
-    "const VERSION = '4.249.0'", "const VERSION = '4.249.3'", "const  VERSION = '4.249.2'"]) {
+    "const VERSION = '4.249.0'", "const VERSION = '4.249.4'", "const  VERSION = '4.249.3'"]) {
     const changed = current.replace(statement, replacement)
     assert.notEqual(changed, current)
     assert.throws(() => releaseFingerprint(changed), { code: 'ERR_ASSERTION' })

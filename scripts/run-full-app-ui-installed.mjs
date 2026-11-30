@@ -24,7 +24,7 @@ import { createFullAppCapturePaint } from './full-app-ui-capture-paint.mjs'
 import { readGitSourceObjects } from './full-app-ui-git-sources.mjs'
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url))
-const VERSION = '4.249.2'
+const VERSION = '4.249.3'
 const API_BASE = 'http://127.0.0.1:27121'
 const REPORT = 'full-app-ui-installed.json'
 const LEDGER_FILE = 'scripts/full-app-ui-routes.json'
