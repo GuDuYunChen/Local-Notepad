@@ -8,6 +8,9 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { deflateSync } from 'node:zlib'
 import { runInNewContext } from 'node:vm'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
+import { createFullAppReadOnlyDiagnostic } from './run-full-app-ui-installed.mjs'
 import { ensureNavigationSidebar } from './full-app-ui-navigation.mjs'
 import { projectsRoutes } from './full-app-ui-projects.mjs'
 import { FULL_APP_GROUPS, FULL_APP_MATRIX, FULL_APP_PRODUCT_SOURCE_FILES, FULL_APP_RUNTIME_SOURCE_FILES, FULL_APP_VERIFIER_SOURCE_FILES, fullAppProductPageSources,
@@ -18,6 +21,175 @@ import { FULL_APP_GROUPS, FULL_APP_MATRIX, FULL_APP_PRODUCT_SOURCE_FILES, FULL_A
 const clone = value => structuredClone(value)
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
 const fp = filename => ({ filename, bytes: 1600, sha256: '1'.repeat(64) })
+
+// Exercise the actual nested command and PS wrapper, with synthetic process
+// events and a controlled deadline. No Windows process or acceptance is made.
+function readOnlyCommandHarness({ respond, spawnError, spawnEvent = true, saveError, killError } = {}) {
+  const source = readFileSync(new URL('./run-full-app-ui-installed.mjs', import.meta.url), 'utf8')
+  const start = source.indexOf('  const command = async '), end = source.indexOf('  const labBackendProcesses = async ')
+  assert.ok(start > 0 && end > start)
+  const report = { commands: [], complete: false, forceTerminated: false }, calls = [], kills = [], timers = [], waits = [], saved = [], liveCommands = new Set()
+  let now = 0
+  const close = (child, code = 0, signal = null) => { child.exitCode = code; child.emit('exit', code, signal); child.emit('close', code, signal) }
+  const context = { assert, Buffer, createFullAppReadOnlyDiagnostic, report, liveCommands, scratch: 'C:\\owned-test', cleanEnvironment: {},
+    performance: { now: () => now }, traceData() {},
+    save() { saved.push(clone(report)); if (saveError) throw saveError },
+    setTimeout(callback, ms) { const timer = { callback, ms, cleared: false }; timers.push(timer); return timer },
+    clearTimeout(timer) { if (timer) timer.cleared = true },
+    sleep: async ms => { waits.push(ms) },
+    spawn(file, args, options) {
+      if (spawnError) throw spawnError
+      const child = new EventEmitter(); child.pid = 8123 + calls.length; child.exitCode = null
+      child.stdout = new PassThrough(); child.stderr = new PassThrough()
+      const call = { file, args, options, child }; calls.push(call)
+      queueMicrotask(() => { if (spawnEvent) child.emit('spawn'); respond?.(call, { close, report }) })
+      return child
+    },
+    spawnSync(file, args, options) {
+      kills.push({ file, args: [...args], options: { ...options } })
+      if (killError) throw killError
+      close(calls.at(-1).child, 1); return { status: 0 }
+    },
+  }
+  const methods = runInNewContext('(()=>{' + source.slice(start, end) + ';return {command,ps}})()', context)
+  return { ...methods, report, calls, kills, timers, waits, saved, liveCommands, close,
+    setNow: value => { now = value },
+    deadline() { const timer = timers.at(-1); assert.equal(timer.cleared, false); now = timer.ms; timer.callback() } }
+}
+function readOnlyMarkers(call) {
+  const script = Buffer.from(call.args[3], 'base64').toString('utf16le')
+  return [...script.matchAll(/\[Console\]::Error\.WriteLine\('([^']+)'\)/g)].map(match => match[1])
+}
+const syntheticReadOnlyQuery = 'ConvertTo-Json -InputObject @() -Compress'
+
+test('read-only diagnostics bind fresh invocations without changing JSON or installer command receipts', async () => {
+  let invocation = 0
+  const h = readOnlyCommandHarness({ respond(call, { close }) {
+    for (const marker of readOnlyMarkers(call)) call.child.stderr.write(marker + '\r\n')
+    call.child.stdout.write(JSON.stringify({ fresh: ++invocation })); close(call.child)
+  } })
+  assert.deepEqual(clone(await h.ps(syntheticReadOnlyQuery, 'registrations-before-install')), { fresh: 1 })
+  assert.deepEqual(clone(await h.ps(syntheticReadOnlyQuery, 'shortcuts-before-install')), { fresh: 2 })
+  assert.equal(h.calls.length, 2); assert.equal(h.kills.length, 0); assert.deepEqual(h.report.commands, [])
+  assert.deepEqual(h.timers.map(timer => timer.ms), [20000, 20000])
+  assert.notEqual(h.report.readOnlyCommands[0].nonce, h.report.readOnlyCommands[1].nonce)
+  for (const receipt of h.report.readOnlyCommands) {
+    assert.equal(receipt.jsonParsed, true); assert.equal(receipt.markerProtocolComplete, true)
+    assert.deepEqual(receipt.markerPhases, ['powershell-ready', 'query-started', 'query-finished'])
+    assert.equal(receipt.stages.find(stage => stage.stage === 'process-close').code, 0)
+    assert.equal(receipt.error, undefined)
+  }
+})
+
+test('ready/query markers, valid JSON and exit cannot replace close or reset the absolute deadline', async () => {
+  const h = readOnlyCommandHarness({ respond(call) {
+    for (const marker of readOnlyMarkers(call)) call.child.stderr.write(marker + '\n')
+    call.child.stdout.write('[]'); call.child.exitCode = 0; call.child.emit('exit', 0, null)
+  } })
+  const pending = h.ps(syntheticReadOnlyQuery, 'registrations-before-install')
+  let settled = false; pending.then(() => { settled = true }, () => { settled = true })
+  await Promise.resolve(); await Promise.resolve()
+  assert.equal(settled, false); assert.equal(h.timers.length, 1); assert.equal(h.timers[0].ms, 20000)
+  const rejected = assert.rejects(pending, /Owned Full application UI command deadline/)
+  h.deadline(); await rejected
+  assert.equal(h.calls.length, 1); assert.equal(h.kills.length, 0); assert.equal(h.report.forceTerminated, false)
+  assert.deepEqual(h.waits, []); assert.equal(h.report.readOnlyCommands[0].jsonParsed, false)
+  assert.match(h.report.cleanupError, /did not confirm termination/)
+  assert.equal(h.report.readOnlyCommands[0].stages.find(stage => stage.stage === 'command-deadline').elapsedMs, 20000)
+})
+
+test('missing or foreign markers cannot alter a real code-zero fresh JSON result', async () => {
+  const h = readOnlyCommandHarness({ respond(call, { close }) {
+    call.child.stderr.write('NOTEPAD_READ_ONLY:' + 'f'.repeat(32) + ':shortcuts-after-uninstall:powershell-ready\n')
+    call.child.stdout.write('[]'); close(call.child)
+  } })
+  assert.deepEqual(clone(await h.ps(syntheticReadOnlyQuery, 'registrations-before-install')), [])
+  const receipt = h.report.readOnlyCommands[0]
+  assert.equal(receipt.markerProtocolComplete, false); assert.equal(receipt.ignoredMarkers, 1)
+  assert.equal(receipt.jsonParsed, true); assert.equal(receipt.stages.some(stage => stage.stage === 'powershell-ready'), false)
+})
+
+test('real nonzero close still refuses complete markers and apparently valid JSON', async () => {
+  const h = readOnlyCommandHarness({ respond(call, { close }) {
+    for (const marker of readOnlyMarkers(call)) call.child.stderr.write(marker + '\n')
+    call.child.stdout.write('[]'); close(call.child, 7)
+  } })
+  await assert.rejects(h.ps(syntheticReadOnlyQuery, 'registrations-before-install'))
+  assert.equal(h.report.readOnlyCommands[0].jsonParsed, false)
+  assert.equal(h.report.readOnlyCommands[0].stages.find(stage => stage.stage === 'process-close').code, 7)
+  assert.equal(h.calls.length, 1); assert.equal(h.kills.length, 0)
+})
+
+test('fresh JSON parse failure stays a failure after code-zero close and complete markers', async () => {
+  const h = readOnlyCommandHarness({ respond(call, { close }) {
+    for (const marker of readOnlyMarkers(call)) call.child.stderr.write(marker + '\n')
+    call.child.stdout.write('invalid-json'); close(call.child)
+  } })
+  await assert.rejects(h.ps(syntheticReadOnlyQuery, 'shortcuts-before-install'), error => error.name === 'SyntaxError')
+  assert.equal(h.report.readOnlyCommands[0].error.phase, 'json-parse')
+  assert.equal(h.report.readOnlyCommands[0].jsonParsed, false); assert.equal(h.calls.length, 1)
+})
+
+test('the original process error is retained and never retried', async () => {
+  const original = Object.assign(new Error('synthetic spawn refusal'), { code: 'ENOENT' })
+  const h = readOnlyCommandHarness({ spawnEvent: false, respond(call, { close }) { call.child.emit('error', original); close(call.child, -2) } })
+  await assert.rejects(h.ps(syntheticReadOnlyQuery, 'registrations-before-install'), error => error === original)
+  assert.equal(h.report.readOnlyCommands[0].error.phase, 'process-error')
+  assert.equal(h.calls.length, 1); assert.equal(h.kills.length, 0)
+  assert.equal(h.report.readOnlyCommands[0].stages.some(stage => stage.stage === 'process-spawned'), false)
+})
+
+test('a synchronous spawn refusal is recorded as dispatch, not JSON parsing', async () => {
+  const original = new Error('synthetic synchronous spawn refusal'), h = readOnlyCommandHarness({ spawnError: original })
+  await assert.rejects(h.ps(syntheticReadOnlyQuery, 'registrations-before-install'), error => error === original)
+  assert.equal(h.report.readOnlyCommands[0].error.phase, 'command-dispatch')
+  assert.equal(h.report.readOnlyCommands[0].pid, null); assert.equal(h.timers.length, 0)
+})
+
+test('diagnostic checkpoint and owned cleanup errors preserve the first deadline and attempted kill', async () => {
+  const h = readOnlyCommandHarness({ saveError: new Error('synthetic diagnostic write failure'), killError: new Error('synthetic kill failure') })
+  const pending = h.ps(syntheticReadOnlyQuery, 'registrations-before-install')
+  const rejected = assert.rejects(pending, /Owned Full application UI command deadline/)
+  h.deadline(); await rejected
+  assert.equal(h.calls.length, 1); assert.equal(h.kills.length, 1); assert.deepEqual(h.waits, [3000])
+  assert.equal(h.report.readOnlyCommands[0].error.messageSHA256, hash('Owned Full application UI command deadline'))
+  assert.equal(h.report.readOnlyCommands[0].jsonParsed, false); assert.ok(h.report.cleanupError)
+  const retained = clone(h.report.readOnlyCommands[0])
+  h.calls[0].child.stderr.write(readOnlyMarkers(h.calls[0])[0] + '\n'); h.close(h.calls[0].child)
+  assert.deepEqual(h.report.readOnlyCommands[0], retained, 'Late process activity cannot rewrite the completed refusal')
+})
+
+test('a checkpoint failure after a successful command remains the original rejection', async () => {
+  const original = new Error('synthetic post-close checkpoint failure')
+  const h = readOnlyCommandHarness({ saveError: original, respond(call, { close }) { call.child.stdout.write('[]'); close(call.child) } })
+  await assert.rejects(h.ps(syntheticReadOnlyQuery, 'registrations-before-install'), error => error === original)
+  assert.equal(h.report.readOnlyCommands[0].error.messageSHA256, hash(original.message))
+  assert.equal(h.report.readOnlyCommands[0].jsonParsed, false); assert.equal(h.calls.length, 1)
+  assert.equal(h.kills.length, 0)
+})
+
+test('marker parsing and diagnostic output remain bounded without retaining private text', () => {
+  const nonce = 'a'.repeat(32), d = createFullAppReadOnlyDiagnostic('registrations-before-install', nonce)
+  const prefix = 'NOTEPAD_READ_ONLY:' + nonce + ':registrations-before-install:'
+  const bytes = Buffer.from('CREDENTIAL=synthetic-private-value'.repeat(10000) + '\n' + prefix + 'query-finished\n' + prefix + 'powershell-ready\n')
+  d.data('stderr', bytes.subarray(0, bytes.length - 11), 1); d.data('stderr', bytes.subarray(bytes.length - 11), 2)
+  d.data('stderr', Buffer.from(prefix + 'query-started\n' + prefix + 'query-finished\n'), 3)
+  for (let index = 0; index < 100; index++) d.event('bounded-contract-event', index)
+  d.finish(5)
+  assert.equal(d.receipt.markerProtocolComplete, true); assert.equal(d.receipt.ignoredMarkers, 1)
+  assert.ok(d.receipt.stages.length <= 12); assert.ok(JSON.stringify(d.receipt).length < 5000)
+  assert.equal(JSON.stringify(d.receipt).includes('synthetic-private-value'), false)
+  assert.equal(d.receipt.output.stderr.bytes, bytes.length + Buffer.byteLength(prefix + 'query-started\n' + prefix + 'query-finished\n'))
+})
+
+test('diagnostic additions leave the two labeled installer command receipts and budgets intact', async () => {
+  const h = readOnlyCommandHarness({ respond(call, { close }) { call.child.stdout.write('original command output'); close(call.child) } })
+  for (const label of ['additional-ui-install', 'additional-ui-uninstall']) await h.command('owned-installer.exe', [], { label, verbatim: true })
+  assert.deepEqual(h.report.commands.map(command => command.label), ['additional-ui-install', 'additional-ui-uninstall'])
+  assert.ok(h.report.commands.every(command => command.code === 0 && command.signal === null && command.timedOut === false))
+  assert.equal(h.report.readOnlyCommands, undefined); assert.deepEqual(h.timers.map(timer => timer.ms), [90000, 90000])
+})
+
 const application = { executable: 'C:\\owned\\application\\记事本.exe', version: '4.249.3', packaged: true,
   executableSHA256: '2'.repeat(64), asarSHA256: '3'.repeat(64), backendSHA256: '4'.repeat(64) }
 function ledgerFixture() {

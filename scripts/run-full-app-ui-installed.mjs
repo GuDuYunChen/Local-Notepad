@@ -3,7 +3,7 @@
 // This group has its own machine/default-data baseline and never reuses old PIDs.
 import assert from 'node:assert/strict'
 import { spawn, spawnSync, execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { createServer } from 'node:net'
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -40,6 +40,66 @@ const fingerprint = fullAppEvidenceFingerprint
 const sourceFingerprint = filename => {
   const bytes = Buffer.from(canonical(filename), 'utf8')
   return { filename: path.basename(filename), bytes: bytes.length, sha256: sha(bytes), canonicalization: 'git-LF' }
+}
+
+// Diagnostics only: none of these markers resolves a command, restarts its
+// deadline, or substitutes for its real close/code and fresh JSON result.
+export function createFullAppReadOnlyDiagnostic(operation, nonce = randomBytes(16).toString('hex')) {
+  assert.match(operation, /^(registrations|shortcuts)-(before-install|after-install|after-uninstall)$/)
+  assert.match(nonce, /^[a-f0-9]{32}$/)
+  const prefix = 'NOTEPAD_READ_ONLY:' + nonce + ':' + operation + ':'
+  const phases = ['powershell-ready', 'query-started', 'query-finished']
+  const hashes = { stdout: createHash('sha256'), stderr: createHash('sha256') }
+  const receipt = { operation, nonce, timeoutMs: 20000, pid: null, stages: [], ignoredMarkers: 0,
+    output: { stdout: { bytes: 0 }, stderr: { bytes: 0 } }, markerPhases: [], jsonParsed: false }
+  let line = '', overlong = false, finished = false
+  const event = (stage, elapsedMs, detail = {}) => {
+    if (!finished && receipt.stages.length < 12) receipt.stages.push({ stage, elapsedMs, ...detail })
+  }
+  const error = (phase, value, elapsedMs) => {
+    if (finished && phase !== 'json-parse' && phase !== 'command-dispatch') return
+    const message = String(value?.message || value)
+    receipt.error ??= { phase, name: String(value?.name || 'Error').slice(0, 80),
+      code: typeof value?.code === 'string' ? value.code.slice(0, 80) : null,
+      messageBytes: Buffer.byteLength(message), messageSHA256: sha(message), elapsedMs }
+  }
+  return { receipt,
+    wrap(source) {
+      const marker = phase => `[Console]::Error.WriteLine('${prefix + phase}');[Console]::Error.Flush();`
+      return marker(phases[0]) + marker(phases[1]) + source + ';' + marker(phases[2])
+    },
+    start(pid) { receipt.pid = Number.isSafeInteger(pid) ? pid : null; receipt.startedAt = new Date().toISOString() },
+    event, error,
+    data(stream, bytes, elapsedMs) {
+      if (finished) return
+      hashes[stream].update(bytes); receipt.output[stream].bytes += Buffer.byteLength(bytes)
+      if (stream !== 'stderr') return
+      // Retain only a bounded line of the ASCII marker protocol. No raw command
+      // output, registry values, environment or credential material is logged.
+      for (const character of String(bytes)) {
+        if (character !== '\n') {
+          if (line.length < 256) line += character
+          else overlong = true
+          continue
+        }
+        const value = line.replace(/\r$/, '')
+        if (!overlong && value.startsWith('NOTEPAD_READ_ONLY:')) {
+          const expected = phases[receipt.markerPhases.length]
+          if (expected && value === prefix + expected) {
+            receipt.markerPhases.push(expected); event(expected, elapsedMs)
+          } else receipt.ignoredMarkers++
+        }
+        line = ''; overlong = false
+      }
+    },
+    finish(elapsedMs) {
+      if (finished) return
+      event('command-finished', elapsedMs)
+      for (const stream of ['stdout', 'stderr']) receipt.output[stream].sha256 = hashes[stream].digest('hex')
+      receipt.markerProtocolComplete = receipt.markerPhases.length === phases.length
+      finished = true; line = ''
+    },
+  }
 }
 
 export function validateFullAppOriginalInstallation({ pin, original, accepted, sourceProof, currentApplication }) {
@@ -277,39 +337,68 @@ export async function runFullAppUiInstalled({ group, pin, installerPath, origina
   for (const key of Object.keys(cleanEnvironment)) if (/TOKEN|SECRET|PASSWORD|CREDENTIAL/i.test(key)) delete cleanEnvironment[key]
   for (const key of ['ELECTRON_RUN_AS_NODE', 'NOTEPAD_DATA', 'PORT']) delete cleanEnvironment[key]
   const traceData = value => { trace = (trace + String(value)).slice(-180000) }
-  const command = async (file, args, { label, verbatim = false, timeout = 90000, input } = {}) => {
+  const command = async (file, args, { label, verbatim = false, timeout = 90000, input, diagnostic } = {}) => {
     const started = performance.now(), child = spawn(file, args, { cwd: scratch, env: cleanEnvironment,
       stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], windowsHide: true, windowsVerbatimArguments: verbatim })
     liveCommands.add(child)
-    let output = '', errors = '', timer, timedOut = false, terminal, recorded = false
-    child.stdout.on('data', bytes => { output = (output + bytes).slice(-100000) }); child.stderr.on('data', bytes => { errors = (errors + bytes).slice(-100000) })
+    let output = '', errors = '', timer, timedOut = false, terminal, recorded = false, failure
+    const elapsed = () => Math.max(0, performance.now() - started)
+    diagnostic?.start(child.pid)
+    if (diagnostic) {
+      child.once('spawn', () => diagnostic.event('process-spawned', elapsed()))
+      child.once('exit', (code, signal) => diagnostic.event('process-exit', elapsed(), { code, signal }))
+    }
+    child.stdout.on('data', bytes => { output = (output + bytes).slice(-100000); diagnostic?.data('stdout', bytes, elapsed()) })
+    child.stderr.on('data', bytes => { errors = (errors + bytes).slice(-100000); diagnostic?.data('stderr', bytes, elapsed()) })
     child.stdout.on('error', traceData); child.stderr.on('error', traceData)
     const done = new Promise((resolve, reject) => {
-      child.once('error', reject)
-      child.once('close', (code, signal) => { terminal = { code, signal }; liveCommands.delete(child); resolve(terminal) })
+      child.once('error', error => { diagnostic?.error('process-error', error, elapsed()); reject(error) })
+      child.once('close', (code, signal) => { terminal = { code, signal }; liveCommands.delete(child); diagnostic?.event('process-close', elapsed(), terminal); resolve(terminal) })
     })
     done.catch(() => {})
     if (input !== undefined) { child.stdin.on('error', traceData); child.stdin.end(input) }
     try {
-      const result = await Promise.race([done, new Promise((_, reject) => { timer = setTimeout(() => { timedOut = true; reject(Error('Owned Full application UI command deadline')) }, timeout) })])
+      const result = await Promise.race([done, new Promise((_, reject) => { timer = setTimeout(() => { timedOut = true; diagnostic?.event('command-deadline', elapsed()); reject(Error('Owned Full application UI command deadline')) }, timeout) })])
       if (label) { report.commands.push({ label, pid: child.pid, ...result, timedOut, elapsedMs: Math.round(performance.now() - started) }); recorded = true; save() }
       assert.equal(result.signal, null); assert.equal(result.code, 0, errors || label || 'Native command failed')
       return output.trim()
+    } catch (error) {
+      failure = error; diagnostic?.error('command', error, elapsed()); throw error
     } finally {
       clearTimeout(timer)
+      const preserveFailure = action => {
+        try { return action() } catch (error) {
+          if (!diagnostic || !failure) throw error
+          diagnostic.error('cleanup', error, elapsed())
+          report.cleanupError ??= 'Read-only command diagnostic or owned cleanup failed after the original command error'
+        }
+      }
       if (timedOut && child.exitCode === null && Number.isSafeInteger(child.pid)) {
-        report.forceTerminated = true; report.complete = false; save()
-        spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { timeout: 10000, stdio: 'ignore' })
+        diagnostic?.event('owned-force-termination-requested', elapsed())
+        report.forceTerminated = true; report.complete = false; preserveFailure(save)
+        preserveFailure(() => spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { timeout: 10000, stdio: 'ignore' }))
         await Promise.race([done.catch(() => {}), sleep(3000)])
       }
       if (label && !recorded) report.commands.push({ label, pid: child.pid ?? null,
         ...(terminal || { code: null, signal: null }), timedOut, terminalConfirmed: Boolean(terminal), elapsedMs: Math.round(performance.now() - started) })
       if (timedOut && liveCommands.has(child)) report.cleanupError ??= 'Owned native command did not confirm termination'
-      save()
+      diagnostic?.finish(elapsed())
+      preserveFailure(save)
     }
   }
-  const ps = async source => command('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand',
-    Buffer.from("$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new();" + source, 'utf16le').toString('base64')], { timeout: 20000 })
+  const ps = async (source, operation) => {
+    const diagnostic = createFullAppReadOnlyDiagnostic(operation)
+    const receipts = (report.readOnlyCommands ||= [])
+    if (receipts.length < 16) receipts.push(diagnostic.receipt)
+    else report.readOnlyCommandDiagnosticsTruncated = true
+    let outputReceived = false
+    try {
+      const output = await command('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand',
+        Buffer.from("$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new();" + diagnostic.wrap(source), 'utf16le').toString('base64')], { timeout: 20000, diagnostic })
+      outputReceived = true
+      const value = JSON.parse(output); diagnostic.receipt.jsonParsed = true; return value
+    } catch (error) { diagnostic.error(outputReceived ? 'json-parse' : 'command-dispatch', error, null); throw error }
+  }
   const labBackendProcesses = async ({ parentPid, pid, timeout }) => {
     assert.equal(group, 'local-sync-lab')
     assert.ok(Number.isInteger(timeout) && timeout > 0 && timeout <= 5000)
@@ -331,8 +420,8 @@ export async function runFullAppUiInstalled({ group, pin, installerPath, origina
     assert.equal(processes.length, 1, 'The actual installed App must own exactly one backend process')
     return validateLocalSyncLabBackendProcess(processes[0], report.pid, path.join(installDirectory, 'resources/bin/notepad-server.exe'))
   }
-  const registrations = async () => JSON.parse(await ps(UI_INSTALLED_REGISTRATION_QUERY))
-  const links = async () => JSON.parse(await ps("$links=@();foreach($folder in @([Environment]::GetFolderPath('DesktopDirectory'),[Environment]::GetFolderPath('Programs'))){$p=Join-Path $folder '记事本.lnk';if(Test-Path -LiteralPath $p){$links+=@{path=$p}}};ConvertTo-Json -InputObject @($links) -Compress"))
+  const registrations = async phase => ps(UI_INSTALLED_REGISTRATION_QUERY, 'registrations-' + phase)
+  const links = async phase => ps("$links=@();foreach($folder in @([Environment]::GetFolderPath('DesktopDirectory'),[Environment]::GetFolderPath('Programs'))){$p=Join-Path $folder '记事本.lnk';if(Test-Path -LiteralPath $p){$links+=@{path=$p}}};ConvertTo-Json -InputObject @($links) -Compress", 'shortcuts-' + phase)
   const evaluate = async expression => {
     const result = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })
     assert.equal(result.exceptionDetails, undefined, JSON.stringify(result.exceptionDetails)); return result.result?.value
@@ -471,20 +560,20 @@ export async function runFullAppUiInstalled({ group, pin, installerPath, origina
     assert.equal(existsSync(copy), false); copyFileSync(source, copy); assert.equal(sha(readFileSync(copy)), sha(readFileSync(source)))
     await command(copy, nsisArgs(scratch, installDirectory, true), { label: 'additional-ui-uninstall', verbatim: true })
     for (const file of [executablePath, path.join(installDirectory, 'resources/app.asar'), path.join(installDirectory, 'resources/bin/notepad-server.exe')]) assert.equal(existsSync(file), false)
-    assert.deepEqual(await registrations(), []); assert.deepEqual(await links(), []); uninstalled = true
+    assert.deepEqual(await registrations('after-uninstall'), []); assert.deepEqual(await links('after-uninstall'), []); uninstalled = true
     report.uninstalled = true; save()
   }
   let failure
   try {
-    assert.deepEqual(await registrations(), [], 'This new matrix runner must begin without an existing application registration')
-    assert.deepEqual(await links(), [], 'This new matrix runner has an existing application shortcut')
+    assert.deepEqual(await registrations('before-install'), [], 'This new matrix runner must begin without an existing application registration')
+    assert.deepEqual(await links('before-install'), [], 'This new matrix runner has an existing application shortcut')
     await freePort(27121)
     await command(installerPath, nsisArgs(scratch, installDirectory), { label: 'additional-ui-install', verbatim: true })
     const appIdentity = { executable: executablePath, executableSHA256: sha(readFileSync(executablePath)),
       asarSHA256: sha(readFileSync(path.join(installDirectory, 'resources/app.asar'))),
       backendSHA256: sha(readFileSync(path.join(installDirectory, 'resources/bin/notepad-server.exe'))) }
     for (const key of ['executableSHA256', 'asarSHA256', 'backendSHA256']) assert.equal(appIdentity[key], originalApplication[key], 'Additional installed application differs: ' + key)
-    const registered = await registrations(); report.registrationRead = registered; report.app = appIdentity; save()
+    const registered = await registrations('after-install'); report.registrationRead = registered; report.app = appIdentity; save()
     report.registration = validateUiInstalledRegistration(registered, installDirectory, VERSION); save()
     assert.deepEqual(snapshot(defaultData), defaultBefore)
     windowSession = createDesktopWindowSession({ onEvent: event => { report.windowHelper.events.push(event); save() } })
